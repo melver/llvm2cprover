@@ -18,7 +18,7 @@
 //! diagnostics specific and avoids a second feature-classification pass.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use cprover_bindings::InternedString;
@@ -38,7 +38,7 @@ use inkwell::llvm_sys::core::{
     LLVMGetSwitchCaseValue, LLVMGetUnwindDest, LLVMIsAConstantDataSequential, LLVMIsAConstantExpr,
     LLVMIsAGlobalVariable, LLVMIsAInlineAsm, LLVMIsCleanup, LLVMIsUndef,
 };
-use inkwell::llvm_sys::prelude::LLVMValueRef;
+use inkwell::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMValueRef};
 use inkwell::types::{AnyType, AnyTypeEnum, BasicTypeEnum, FunctionType};
 use inkwell::values::{
     AnyValue, AsValueRef, BasicValue, BasicValueEnum, CallSiteValue, FunctionValue, GlobalValue,
@@ -139,6 +139,8 @@ struct FunctionLowerer<'a, 'ctx, 'c> {
     // Innermost active save is last; stackrestore pops up to its matching entry and
     // emits Stmt::dead for each tracked VLA slot.
     stack_saves: Vec<(usize, Vec<Expr>)>,
+    /// Loop headers from [`analysis::lowering_order`], for [`analysis::may_wrap`].
+    loop_headers: HashSet<LLVMBasicBlockRef>,
 }
 
 impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
@@ -177,6 +179,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             poison: RefCell::new(Vec::new()),
             poison_count: Cell::new(0),
             stack_saves: Vec::new(),
+            loop_headers: HashSet::new(),
         }
     }
 
@@ -204,7 +207,8 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
 
         // Lower blocks in RPO so that every SSA definition is available before
         // phi_edge_assignments tries to reference it on a successor edge.
-        let blocks = analysis::lowering_order(self.function);
+        let blocks;
+        (blocks, self.loop_headers) = analysis::lowering_order(self.function);
         let mut body = Vec::new();
         for block in blocks {
             body.push(self.lower_basic_block(block)?);
@@ -415,7 +419,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         };
         // Integer promotion makes most C `nsw` provably non-wrapping; check only the rest.
         let (may_nsw, may_nuw) = if nsw || nuw {
-            analysis::may_wrap(instruction)
+            analysis::may_wrap(instruction, &self.loop_headers)
         } else {
             (false, false)
         };

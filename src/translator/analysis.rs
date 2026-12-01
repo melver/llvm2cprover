@@ -17,12 +17,12 @@ use inkwell::llvm_sys::core::{
     LLVMConstIntGetSExtValue, LLVMConstIntGetZExtValue, LLVMConstNull, LLVMCountIncoming,
     LLVMGetAggregateElement, LLVMGetBasicBlockTerminator, LLVMGetCalledValue, LLVMGetConstOpcode,
     LLVMGetElementType, LLVMGetFirstUse, LLVMGetGEPSourceElementType, LLVMGetIncomingValue,
-    LLVMGetInstructionOpcode, LLVMGetIntTypeWidth, LLVMGetIntrinsicID, LLVMGetNextUse,
-    LLVMGetNumOperands, LLVMGetNumSuccessors, LLVMGetOperand, LLVMGetSuccessor, LLVMGetTypeKind,
-    LLVMGetUser, LLVMGetVectorSize, LLVMIsAConstantAggregateZero, LLVMIsAConstantDataVector,
-    LLVMIsAConstantExpr, LLVMIsAConstantInt, LLVMIsAConstantVector, LLVMIsAFunction,
-    LLVMIsAGetElementPtrInst, LLVMIsAInstruction, LLVMIsALoadInst, LLVMIsAStoreInst, LLVMIsNull,
-    LLVMLookupIntrinsicID, LLVMStructGetTypeAtIndex, LLVMTypeOf,
+    LLVMGetInstructionOpcode, LLVMGetInstructionParent, LLVMGetIntTypeWidth, LLVMGetIntrinsicID,
+    LLVMGetNextUse, LLVMGetNumOperands, LLVMGetNumSuccessors, LLVMGetOperand, LLVMGetSuccessor,
+    LLVMGetTypeKind, LLVMGetUser, LLVMGetVectorSize, LLVMIsAConstantAggregateZero,
+    LLVMIsAConstantDataVector, LLVMIsAConstantExpr, LLVMIsAConstantInt, LLVMIsAConstantVector,
+    LLVMIsAFunction, LLVMIsAGetElementPtrInst, LLVMIsAInstruction, LLVMIsALoadInst,
+    LLVMIsAStoreInst, LLVMIsNull, LLVMLookupIntrinsicID, LLVMStructGetTypeAtIndex, LLVMTypeOf,
 };
 use inkwell::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMTypeRef, LLVMValueRef};
 use inkwell::llvm_sys::target::{LLVMABISizeOfType, LLVMOffsetOfElement};
@@ -36,7 +36,14 @@ use inkwell::values::{AsValueRef, FunctionValue, GlobalValue, InstructionValue};
 /// place an outer loop's latch inside an inner loop's range, and CBMC then counts inner
 /// iterations against the outer loop. Moving a loop's body up to its header keeps the RPO
 /// property `blocks_in_rpo` relies on, because the header dominates the whole body.
-pub(super) fn lowering_order(function: FunctionValue<'_>) -> Vec<BasicBlock<'_>> {
+///
+/// Also returns the blocks entered by a retreating edge in RPO (loop headers, if the CFG is
+/// reducible). Every cycle of SSA dependencies passes through a `phi` in one of these: a
+/// definition dominates its uses, and dominators precede in RPO, so along forward edges
+/// dependencies only move later; a cycle needs an incoming edge that does not.
+pub(super) fn lowering_order(
+    function: FunctionValue<'_>,
+) -> (Vec<BasicBlock<'_>>, HashSet<LLVMBasicBlockRef>) {
     let rpo = blocks_in_rpo(function);
     let index: HashMap<BasicBlock<'_>, usize> =
         rpo.iter().enumerate().map(|(i, &bb)| (bb, i)).collect();
@@ -55,10 +62,17 @@ pub(super) fn lowering_order(function: FunctionValue<'_>) -> Vec<BasicBlock<'_>>
                 .collect()
         })
         .collect();
-    loop_contiguous_order(&succs)
+    let headers = succs
+        .iter()
+        .enumerate()
+        .flat_map(|(u, ss)| ss.iter().filter(move |&&h| h <= u))
+        .map(|&h| rpo[h].as_mut_ptr())
+        .collect();
+    let order = loop_contiguous_order(&succs)
         .into_iter()
         .map(|i| rpo[i])
-        .collect()
+        .collect();
+    (order, headers)
 }
 
 /// The reachable blocks of `function` in reverse post-order (RPO).
@@ -170,14 +184,22 @@ fn loop_contiguous_order(succs: &[Vec<usize>]) -> Vec<usize> {
 /// Whether `instruction` (`add`/`sub`/`mul`/`shl`) can wrap in the signed (`nsw`) and unsigned
 /// (`nuw`) interpretation, i.e. whether that flag can make its result `poison`. Each is `false`
 /// only when operand ranges prove it cannot, as for C arithmetic on integer-promoted narrow values.
-pub(super) fn may_wrap(instruction: InstructionValue<'_>) -> (bool, bool) {
+/// `loop_headers` are the function's, from [`lowering_order`].
+pub(super) fn may_wrap(
+    instruction: InstructionValue<'_>,
+    loop_headers: &HashSet<LLVMBasicBlockRef>,
+) -> (bool, bool) {
     let value = instruction.as_value_ref();
     let width = int_width(value);
     if width == 0 || width > MAX_WIDTH {
         return (true, true);
     }
     let (lhs, rhs) = unsafe { (LLVMGetOperand(value, 0), LLVMGetOperand(value, 1)) };
-    let mut analysis = Ranges::default();
+    let mut analysis = Ranges {
+        loop_headers,
+        assumed: Vec::new(),
+        cache: HashMap::new(),
+    };
     let (a, b) = (analysis.of(lhs, MAX_DEPTH), analysis.of(rhs, MAX_DEPTH));
     // An empty range (a loop phi nothing outside the loop feeds) proves nothing.
     if a.is_empty() || b.is_empty() {
@@ -596,15 +618,16 @@ fn divisors(value: LLVMValueRef) -> Option<(u128, u128)> {
 }
 
 /// One range query: memoized results under the current loop-`phi` assumptions.
-#[derive(Default)]
-struct Ranges {
+struct Ranges<'a> {
+    /// Blocks whose `phi`s may depend on themselves (see [`lowering_order`]).
+    loop_headers: &'a HashSet<LLVMBasicBlockRef>,
     /// Ranges assumed for `phi`s whose loop is being analysed (innermost last).
     assumed: Vec<(LLVMValueRef, Range)>,
     /// Results under `assumed` as it is now, keyed by value and remaining depth.
     cache: HashMap<(LLVMValueRef, u32), Range>,
 }
 
-impl Ranges {
+impl Ranges<'_> {
     /// [`Range`] of an integer (or integer vector, over all lanes) from its definition, looking
     /// through at most `depth` instructions.
     fn of(&mut self, value: LLVMValueRef, depth: u32) -> Range {
@@ -752,19 +775,27 @@ impl Ranges {
     /// Range of a `phi`: the join of its incoming values. Around a loop an incoming value can
     /// depend on the `phi` itself, so assume a range for it and accept the assumption once the
     /// incoming values provably stay within it (by induction over the loop's iterations).
+    ///
+    /// Only a loop header's `phi` can depend on itself; any other joins once, under the cache.
+    /// Re-evaluating with the cache cleared would repeat all work above it, exponentially in a
+    /// chain of joins. Misjudging a `phi` costs only precision: a cycle without an assumption
+    /// ends at depth 0, with the full range.
     fn phi(&mut self, value: LLVMValueRef, depth: u32) -> Range {
         if let Some(&(_, assumed)) = self.assumed.iter().rev().find(|(phi, _)| *phi == value) {
             return assumed;
         }
-        let incoming = unsafe { LLVMCountIncoming(value) };
+        if !self
+            .loop_headers
+            .contains(&unsafe { LLVMGetInstructionParent(value) })
+        {
+            return self.join_incoming(value, depth);
+        }
         let mut guess = Range::EMPTY;
         for _ in 0..PHI_ITERATIONS {
             // Cached results depend on the assumptions they were computed under.
             self.assumed.push((value, guess));
             let saved = std::mem::take(&mut self.cache);
-            let next = (0..incoming).fold(Range::EMPTY, |acc, i| {
-                acc.join(self.of(unsafe { LLVMGetIncomingValue(value, i) }, depth - 1))
-            });
+            let next = self.join_incoming(value, depth);
             self.cache = saved;
             self.assumed.pop();
             if next.within(guess) {
@@ -773,6 +804,12 @@ impl Ranges {
             guess = guess.join(next);
         }
         Range::full(int_width(value))
+    }
+
+    fn join_incoming(&mut self, phi: LLVMValueRef, depth: u32) -> Range {
+        (0..unsafe { LLVMCountIncoming(phi) }).fold(Range::EMPTY, |acc, i| {
+            acc.join(self.of(unsafe { LLVMGetIncomingValue(phi, i) }, depth - 1))
+        })
     }
 }
 
@@ -898,6 +935,7 @@ mod tests {
         let buffer = MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "test");
         let module = context.create_module_from_ir(buffer).expect("valid IR");
         let function = module.get_function("f").expect("@f");
+        let (_, headers) = lowering_order(function);
         function
             .get_basic_blocks()
             .into_iter()
@@ -908,7 +946,7 @@ mod tests {
             })
             .map(|i| {
                 let name = i.get_name().unwrap().to_string_lossy().into_owned();
-                let (signed, unsigned) = may_wrap(i);
+                let (signed, unsigned) = may_wrap(i, &headers);
                 (name, signed, unsigned)
             })
             .collect()
@@ -948,7 +986,7 @@ mod tests {
             ["entry", "header", "exit", "body"]
         );
         assert_eq!(
-            names(lowering_order(function)),
+            names(lowering_order(function).0),
             ["entry", "header", "body", "exit"]
         );
     }
@@ -1171,6 +1209,25 @@ mod tests {
             "i1 %c, i8 %a",
             &[("w.mul", false, false)],
         );
+    }
+
+    #[test]
+    fn chained_joins_stay_linear() {
+        // Arms reach the previous join at different depths; re-evaluating each join's inputs
+        // with a cleared cache took ~4^16 steps.
+        let mut body = String::from("  %x0 = zext i8 %a to i32\n  br label %s1\n");
+        for k in 1..=16 {
+            let p = k - 1;
+            body += &format!(
+                "s{k}:\n  br i1 %c, label %t{k}, label %e{k}\nt{k}:\n  %t{k}v = add i32 %x{p}, 1\n  \
+                 br label %j{k}\ne{k}:\n  %e{k}a = add i32 %x{p}, 2\n  %e{k}v = add i32 %e{k}a, 3\n  \
+                 br label %j{k}\nj{k}:\n  %x{k} = phi i32 [ %t{k}v, %t{k} ], [ %e{k}v, %e{k} ]\n  \
+                 br label %s{n}\n",
+                n = k + 1
+            );
+        }
+        body += "s17:\n  %w.r = add i32 %x16, 1";
+        check(&body, "i8 %a, i1 %c", &[("w.r", false, false)]);
     }
 
     #[test]
