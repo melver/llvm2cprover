@@ -99,6 +99,7 @@ impl GlobalLowerer {
             }
             LLVMOpcode::LLVMAddrSpaceCast
             | LLVMOpcode::LLVMPtrToInt
+            | LLVMOpcode::LLVMPtrToAddr
             | LLVMOpcode::LLVMIntToPtr
             | LLVMOpcode::LLVMTrunc => Ok(self
                 .lower_const_operand(symbol, &operands, 0, lowerer, symbols, location)?

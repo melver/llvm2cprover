@@ -346,6 +346,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             | InstructionOpcode::Trunc
             | InstructionOpcode::BitCast
             | InstructionOpcode::PtrToInt
+            | InstructionOpcode::PtrToAddr
             | InstructionOpcode::IntToPtr
             | InstructionOpcode::AddrSpaceCast
             | InstructionOpcode::FPExt
@@ -1281,6 +1282,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             InstructionOpcode::ZExt
             | InstructionOpcode::Trunc
             | InstructionOpcode::PtrToInt
+            | InstructionOpcode::PtrToAddr
             | InstructionOpcode::IntToPtr
             | InstructionOpcode::AddrSpaceCast
             | InstructionOpcode::FPExt
