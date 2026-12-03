@@ -54,8 +54,8 @@ pub struct SymbolBuilder {
 impl SymbolBuilder {
     /// Discover global and function declarations in one LLVM module.
     ///
-    /// Report bookkeeping is discarded unless a recording [`ReportCollector`] is
-    /// supplied; see [`SymbolBuilder::build_reporting`].
+    /// Report bookkeeping is discarded unless a recording `ReportCollector` is
+    /// supplied; see `SymbolBuilder::build_reporting`.
     pub fn build<'ctx>(
         &mut self,
         module: &Module<'ctx>,

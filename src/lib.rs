@@ -15,6 +15,8 @@
 //! rather than a separate architecture document, remains the durable source of
 //! truth.
 
+#![warn(missing_docs)]
+
 pub mod contracts;
 pub mod translator;
 pub mod util;
@@ -31,19 +33,26 @@ pub use translator::{
 /// Input encoding selection for LLVM ingestion.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum InputFormat {
+    /// Infer from the file extension (`.bc`, `.ll`), else from the bitcode magic.
     #[default]
     Auto,
+    /// LLVM bitcode.
     Bitcode,
+    /// Textual LLVM IR.
     LlvmIr,
 }
 
 /// Machine model selection for emitted GOTO programs.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum MachineModel {
+    /// Infer from the module's data layout and target triple.
     #[default]
     Auto,
+    /// 32-bit `int`, `long` and pointers.
     Ilp32,
+    /// 32-bit `int`; 64-bit `long` and pointers (Unix-like 64-bit targets).
     Lp64,
+    /// 32-bit `int` and `long`; 64-bit `long long` and pointers (64-bit Windows).
     Llp64,
 }
 

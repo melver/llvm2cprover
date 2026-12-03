@@ -62,7 +62,7 @@ use crate::{UnsoundFeature, UnsoundOptions};
 /// Lowers supported LLVM function bodies into GOTO statements.
 ///
 /// The lowerer is shared across functions but all per-function state lives in
-/// the internal [`FunctionLowerer`].
+/// the internal `FunctionLowerer`.
 #[derive(Debug)]
 pub struct InstructionLowerer<'a> {
     contracts: &'a ContractMap,
