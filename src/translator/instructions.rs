@@ -2920,6 +2920,16 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             return Ok(true);
         }
 
+        // Invariant regions are dropped like lifetime markers: a write inside one is undefined
+        // behavior that goes undetected. The region handle only feeds `llvm.invariant.end`.
+        if callee_name.starts_with("llvm.invariant.start.") {
+            self.assign_result(instruction, body, Type::void_pointer().null())?;
+            return Ok(true);
+        }
+        if callee_name.starts_with("llvm.invariant.end.") {
+            return Ok(true);
+        }
+
         if Self::is_hint(callee_name, args) {
             return Ok(true);
         }
