@@ -64,8 +64,13 @@ pub(crate) const EH_ACTIVE_SYMBOL: &str = "__llvm2cprover_eh_active";
 pub(crate) const EH_PTR_SYMBOL: &str = "__llvm2cprover_eh_ptr";
 pub(crate) const EH_SELECTOR_SYMBOL: &str = "__llvm2cprover_eh_selector";
 
+/// Intrinsics that are pure bookkeeping, dropped before their operands (metadata, or any value
+/// `llvm.fake.use` keeps alive for a debugger) are lowered.
 pub(crate) fn is_metadata_noop_intrinsic(name: &str) -> bool {
-    name.starts_with("llvm.dbg.") || name.starts_with("llvm.experimental.noalias.scope.decl")
+    name.starts_with("llvm.dbg.")
+        || name.starts_with("llvm.experimental.noalias.scope.decl")
+        || name == "llvm.codeview.annotation"
+        || name == "llvm.fake.use"
 }
 
 /// Peel `GlobalAlias` wrappers (`@a = alias ..., ptr @target`) to their aliasee.

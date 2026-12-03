@@ -2869,9 +2869,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             return Ok(true);
         }
 
-        if callee_name == "llvm.x86.sse2.pause" {
-            // `pause` is only a processor scheduling hint for spin loops; it has no observable
-            // effect on program state, so lowering it to a no-op is sound.
+        if Self::is_hint(callee_name, args) {
             return Ok(true);
         }
 
@@ -2902,6 +2900,37 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         }
 
         Ok(false)
+    }
+
+    /// Whether a call is a performance hint or marker, with no effect on program state: lowering it to a
+    /// no-op is sound. Prefetches and cache touches never fault, so their pointer is not checked.
+    /// Barriers, cache maintenance (which can fault or discard data), and waits that return a
+    /// value are deliberately absent.
+    fn is_hint(callee_name: &str, args: &[Expr]) -> bool {
+        match callee_name {
+            "llvm.donothing"
+            | "llvm.sideeffect"
+            | "llvm.x86.sse2.pause"
+            | "llvm.x86.prefetchrs"
+            | "llvm.riscv.pause"
+            | "llvm.aarch64.prefetch"
+            | "llvm.aarch64.prefetch.ir"
+            | "llvm.aarch64.range.prefetch"
+            | "llvm.ppc.dcbt"
+            | "llvm.ppc.dcbtst"
+            | "llvm.ppc.dcbtt"
+            | "llvm.ppc.dcbtstt"
+            | "llvm.ppc.dcbt.with.hint"
+            | "llvm.ppc.dcbtst.with.hint"
+            | "llvm.pseudoprobe" => true,
+            // `hint #n`: only NOP, YIELD, WFE, WFI (which may wake spuriously), SEV and SEVL;
+            // other immediates include instructions with effects (e.g. pointer authentication).
+            "llvm.aarch64.hint" | "llvm.arm.hint" => args
+                .first()
+                .and_then(Expr::int_constant_value)
+                .is_some_and(|n| (BigInt::from(0u8)..=BigInt::from(5u8)).contains(&n)),
+            name => name.starts_with("llvm.prefetch.") || name.starts_with("llvm.var.annotation."),
+        }
     }
 
     fn is_zero_length_memory_intrinsic(&self, args: &[Expr]) -> bool {
