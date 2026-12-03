@@ -1569,6 +1569,13 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 // the semantic translation path.
                 return Ok(());
             }
+            if callee_name == "llvm.allow.runtime.check" {
+                // Takes a `metadata` operand that cannot be lowered; the compiler may choose
+                // either answer at each call, so cover both.
+                let typ = self.types.lower_instruction_result(instruction)?;
+                let value = util::nondet_expr(typ, self.symbols);
+                return self.assign_result(instruction, body, value);
+            }
             let args = (0..call.count_arguments())
                 .map(|index| self.lower_operand(instruction, index))
                 .collect::<Result<Vec<_>>>()?;
@@ -2547,6 +2554,36 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             return Ok(true);
         }
 
+        if matches!(
+            callee_name,
+            "llvm.allow.ubsan.check" | "llvm.experimental.widenable.condition"
+        ) {
+            // The compiler may choose either answer at each call, so cover both.
+            let typ = self.types.lower_instruction_result(instruction)?;
+            let value = util::nondet_expr(typ, self.symbols);
+            self.assign_result(instruction, body, value)?;
+            return Ok(true);
+        }
+
+        if callee_name.starts_with("llvm.objectsize.") {
+            // LLVM always permits the unknown answer: 0 for a minimum (the `i1` at operand 1),
+            // all ones for a maximum.
+            let typ = self.types.lower_instruction_result(instruction)?;
+            if !typ.is_integer() || typ.is_c_bool() {
+                return Err(self
+                    .unsupported_intrinsic(callee_name, "expects an integer result")
+                    .into());
+            }
+            let zero = Expr::int_constant(0, typ);
+            let value = if self.intrinsic_flag(callee_name, args)? {
+                zero
+            } else {
+                zero.bitnot()
+            };
+            self.assign_result(instruction, body, value)?;
+            return Ok(true);
+        }
+
         if callee_name.starts_with("llvm.ctpop") {
             let value = self.lower_int_unary(callee_name, args, Expr::popcount)?;
             self.assign_result(instruction, body, value)?;
@@ -2964,7 +3001,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
     /// `x == 0 ? width : cttz(x, true)` pattern. Otherwise a zero input yields the bit width,
     /// which is CBMC's result when zero is permitted.
     fn lower_count_zeros(&self, callee_name: &str, args: &[Expr], leading: bool) -> Result<Expr> {
-        let zero_is_poison = self.intrinsic_poison_flag(callee_name, args)?;
+        let zero_is_poison = self.intrinsic_flag(callee_name, args)?;
         self.lower_int_unary(callee_name, args, |value| {
             // `i1` lowers to 8-bit `c_bool`; count over a 1-bit bitvector so the width is 1.
             let value = if value.typ().is_c_bool() {
@@ -2993,7 +3030,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
     /// `neg = 0 - x` the result is `neg < x ? neg : x`: for negative `x` the wrapped negation is
     /// the smaller value, and INT_MIN is the only nonzero `x` with `neg == x`.
     fn lower_abs(&self, callee_name: &str, args: &[Expr]) -> Result<Expr> {
-        let int_min_is_poison = self.intrinsic_poison_flag(callee_name, args)?;
+        let int_min_is_poison = self.intrinsic_flag(callee_name, args)?;
         self.lower_int_unary(callee_name, args, |value| {
             let zero = value.typ().zero();
             let neg = Self::int_arith(InstructionOpcode::Sub, zero.clone(), value.clone());
@@ -3010,12 +3047,12 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         })
     }
 
-    /// The constant `i1` poison flag of `llvm.cttz`/`llvm.ctlz` (`is_zero_poison`) and
-    /// `llvm.abs` (`is_int_min_poison`).
-    fn intrinsic_poison_flag(&self, callee_name: &str, args: &[Expr]) -> Result<bool> {
+    /// The constant `i1` flag at operand 1: `is_zero_poison` of `llvm.cttz`/`llvm.ctlz`,
+    /// `is_int_min_poison` of `llvm.abs`, and `min` of `llvm.objectsize`.
+    fn intrinsic_flag(&self, callee_name: &str, args: &[Expr]) -> Result<bool> {
         let flag = args
             .get(1)
-            .ok_or_else(|| self.unsupported_intrinsic(callee_name, "missing poison flag"))?;
+            .ok_or_else(|| self.unsupported_intrinsic(callee_name, "missing flag operand"))?;
         if let Some(flag) = flag.int_constant_value() {
             return Ok(flag != 0.into());
         }
@@ -3023,7 +3060,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             cprover_bindings::goto_program::ExprValue::BoolConstant(value)
             | cprover_bindings::goto_program::ExprValue::CBoolConstant(value) => Ok(*value),
             _ => Err(self
-                .unsupported_intrinsic(callee_name, "non-constant poison flag")
+                .unsupported_intrinsic(callee_name, "non-constant flag operand")
                 .into()),
         }
     }
@@ -3597,7 +3634,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 .unsupported_intrinsic(callee_name, "expects two operands")
                 .into());
         };
-        let zero_is_poison = self.intrinsic_poison_flag(callee_name, args)?;
+        let zero_is_poison = self.intrinsic_flag(callee_name, args)?;
         let len = mask
             .typ()
             .len()
