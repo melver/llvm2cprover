@@ -2525,10 +2525,24 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             return Ok(true);
         }
 
-        if callee_name.starts_with("llvm.expect") {
-            let value = args.first().cloned().ok_or_else(|| {
-                self.unsupported_intrinsic(callee_name, "missing expect argument")
-            })?;
+        // Optimizer annotations that return their first operand unchanged: branch weights,
+        // invariant-group and source annotations, a reassociation barrier, and a renaming copy.
+        if [
+            "llvm.expect.",
+            "llvm.launder.invariant.group.",
+            "llvm.strip.invariant.group.",
+            "llvm.ptr.annotation.",
+            "llvm.annotation.",
+            "llvm.arithmetic.fence.",
+            "llvm.ssa.copy.",
+        ]
+        .iter()
+        .any(|prefix| callee_name.starts_with(prefix))
+        {
+            let value = args
+                .first()
+                .cloned()
+                .ok_or_else(|| self.unsupported_intrinsic(callee_name, "missing operand"))?;
             self.assign_result(instruction, body, value)?;
             return Ok(true);
         }
