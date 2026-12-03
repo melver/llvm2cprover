@@ -31,12 +31,14 @@ use inkwell::FloatPredicate;
 use inkwell::IntPredicate;
 use inkwell::attributes::AttributeLoc;
 use inkwell::basic_block::BasicBlock;
+use inkwell::llvm_sys::LLVMTypeKind;
 use inkwell::llvm_sys::core::{
     LLVMGetCalledFunctionType, LLVMGetCalledValue, LLVMGetClause, LLVMGetMaskValue, LLVMGetNSW,
     LLVMGetNUW, LLVMGetNormalDest, LLVMGetNumArgOperands, LLVMGetNumClauses,
     LLVMGetNumOperandBundles, LLVMGetNumSuccessors, LLVMGetOperand, LLVMGetSuccessor,
-    LLVMGetSwitchCaseValue, LLVMGetUnwindDest, LLVMIsAConstantDataSequential, LLVMIsAConstantExpr,
-    LLVMIsAGlobalVariable, LLVMIsAInlineAsm, LLVMIsCleanup, LLVMIsUndef,
+    LLVMGetSwitchCaseValue, LLVMGetTypeKind, LLVMGetUnwindDest, LLVMIsAConstantDataSequential,
+    LLVMIsAConstantExpr, LLVMIsAGlobalVariable, LLVMIsAInlineAsm, LLVMIsCleanup, LLVMIsUndef,
+    LLVMTypeOf,
 };
 use inkwell::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMValueRef};
 use inkwell::types::{AnyType, AnyTypeEnum, BasicTypeEnum, FunctionType};
@@ -4940,6 +4942,26 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         feature: UnsupportedFeature,
         message: &str,
     ) -> Result<BasicValueEnum<'ctx>> {
+        // Inkwell panics converting a `metadata` or `token` operand to a value; only intrinsics
+        // take one, and those that are supported never lower it.
+        if index < instruction.get_num_operands() {
+            let raw = unsafe { LLVMGetOperand(instruction.as_value_ref(), index) };
+            if matches!(
+                unsafe { LLVMGetTypeKind(LLVMTypeOf(raw)) },
+                LLVMTypeKind::LLVMMetadataTypeKind | LLVMTypeKind::LLVMTokenTypeKind
+            ) {
+                return Err(Diagnostic::unsupported_feature(
+                    feature,
+                    format!(
+                        "unsupported metadata or token operand in {}",
+                        self.function_name
+                    ),
+                )
+                .with_symbol(self.function_name.clone())
+                .with_location(self.instruction_location(instruction))
+                .into());
+            }
+        }
         instruction
             .get_operand(index)
             .and_then(|operand| operand.value())
