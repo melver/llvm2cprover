@@ -175,6 +175,8 @@ construct. In particular:
 
 - unmatched stateful inline assembly always fails closed; exact manifest
   mappings can route it to compiled model functions
+- module-level inline assembly fails closed, even with `--entry`: it may run
+  code outside any call path (e.g. from `.init_array`)
 - unsupported LLVM intrinsics fail closed; a manifest `model` can stand in
 - non-assembly `callbr`, unwind-capable inline assembly, and overlapping
   inline-assembly mappings fail closed
@@ -189,8 +191,9 @@ construct. In particular:
   `POINTER_OFFSET` and `DYNAMIC_OBJECT` are); CBMC runtime functions such as
   `__CPROVER_havoc_object` or the threading primitives stay ordinary calls
 
-Unsupported approximations are opt-in by feature. The only current selector is
-`--unsound=varargs`, which ignores `va_start`, `va_end`, and `va_copy`. Bare
+Unsupported approximations are opt-in by feature: `--unsound=varargs` ignores
+`va_start`, `va_end`, and `va_copy`; `--unsound=module-asm` ignores
+module-level inline assembly. Bare
 `--unsound` enables all available approximations and prints a warning;
 automation should use explicit selectors. Every approximation actually taken is
 included in `--report` output.
@@ -444,8 +447,8 @@ control to an indirect destination.
 after successful translation. It includes:
 
 - referenced-but-undefined input functions, omitting unused declarations
-- every enabled approximation actually taken, with its enclosing function and
-  best-effort source location
+- every enabled approximation actually taken, with its enclosing function (if
+  any) and best-effort source location
 - every compiled inline-assembly model actually used
 - contracts used for ordinary instrumentation or replacement
 - the selected enforcement obligation

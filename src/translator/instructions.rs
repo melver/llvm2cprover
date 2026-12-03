@@ -2953,7 +2953,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             self.report.approximation(
                 UnsoundFeature::VarArgs,
                 callee_name,
-                &self.function_name,
+                Some(&self.function_name),
                 &loc,
             );
             return Ok(true);

@@ -659,6 +659,46 @@ entry:
 }
 
 #[test]
+fn unsound_module_asm_is_reported() {
+    let input = input_file(
+        r#"
+module asm ".symver memcpy, memcpy@GLIBC_2.2.5"
+
+define void @main() {
+entry:
+  ret void
+}
+"#,
+    );
+    let goto = input.with_extension("goto");
+    let report = input.with_extension("report.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_llvm2cprover"))
+        .arg("--input-format=ll")
+        .arg("--unsound=module-asm")
+        .arg("--output")
+        .arg(&goto)
+        .arg("--report")
+        .arg(&report)
+        .arg(&input)
+        .output()
+        .expect("failed to run llvm2cprover");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report_json: Value = serde_json::from_slice(&fs::read(&report).expect("missing report"))
+        .expect("invalid report");
+    assert_eq!(report_json["approximations"][0]["feature"], "module-asm");
+    assert!(report_json["approximations"][0].get("function").is_none());
+
+    for path in [&input, &goto, &report] {
+        fs::remove_file(path).expect("failed to remove test artifact");
+    }
+}
+
+#[test]
 fn asm_manifest_reports_unmodellable_assembly_and_skips_noop_barriers() {
     let input = input_file(
         r#"

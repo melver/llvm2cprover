@@ -50,14 +50,14 @@ impl ReportCollector {
         &mut self,
         feature: UnsoundFeature,
         construct: &str,
-        function: &str,
+        function: Option<&str>,
         location: &Location,
     ) {
         if self.enabled {
             self.approximations.push(Approximation {
                 feature: feature.as_str(),
                 construct: construct.to_owned(),
-                function: function.to_owned(),
+                function: function.map(str::to_owned),
                 location: (!location.is_none()).then(|| JsonLocation::from(location)),
             });
         }
@@ -101,7 +101,9 @@ impl ReportCollector {
 struct Approximation {
     feature: &'static str,
     construct: String,
-    function: String,
+    /// Absent for module-scoped constructs such as module-level inline asm.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    function: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     location: Option<JsonLocation>,
 }

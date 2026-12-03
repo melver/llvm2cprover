@@ -47,6 +47,7 @@ enum DiagnosticFormat {
 enum CliUnsoundFeature {
     All,
     Varargs,
+    ModuleAsm,
 }
 
 impl From<CliMachineModel> for MachineModel {
@@ -203,6 +204,7 @@ fn main() -> std::process::ExitCode {
         UnsoundOptions::new(cli.unsound.into_iter().filter_map(|feature| match feature {
             CliUnsoundFeature::All => None,
             CliUnsoundFeature::Varargs => Some(UnsoundFeature::VarArgs),
+            CliUnsoundFeature::ModuleAsm => Some(UnsoundFeature::ModuleAsm),
         }))
     };
     let config = Config {
@@ -226,7 +228,7 @@ fn main() -> std::process::ExitCode {
         Ok(()) => {
             if bare_unsound {
                 eprintln!(
-                    "Warning: bare --unsound enables every available approximation; prefer --unsound=varargs"
+                    "Warning: bare --unsound enables every available approximation; prefer explicit selectors such as --unsound=varargs"
                 );
             }
             std::process::ExitCode::SUCCESS

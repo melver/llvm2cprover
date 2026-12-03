@@ -61,16 +61,20 @@ pub enum MachineModel {
 pub enum UnsoundFeature {
     /// Ignore LLVM variadic-list setup and teardown intrinsics.
     VarArgs,
+    /// Ignore module-level inline assembly, which may define symbols or run code (e.g. from
+    /// `.init_array`) outside any call path.
+    ModuleAsm,
 }
 
 impl UnsoundFeature {
     /// Every approximation class implemented by this version of llvm2cprover.
-    pub const ALL: &'static [UnsoundFeature] = &[Self::VarArgs];
+    pub const ALL: &'static [UnsoundFeature] = &[Self::VarArgs, Self::ModuleAsm];
 
     /// Stable command-line and report name for this approximation class.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::VarArgs => "varargs",
+            Self::ModuleAsm => "module-asm",
         }
     }
 }

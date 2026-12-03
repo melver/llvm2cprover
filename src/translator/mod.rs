@@ -47,7 +47,7 @@ use serde::Serialize;
 
 use crate::contracts;
 use crate::util;
-use crate::{Config, InputFormat};
+use crate::{Config, InputFormat, UnsoundFeature, UnsoundOptions};
 
 mod analysis;
 mod asm_manifest;
@@ -231,7 +231,7 @@ impl Translator {
             }
             return Ok(());
         }
-        reject_module_inline_asm(&module)?;
+        let module_asm = check_module_inline_asm(&module, &self.config.unsound)?;
         let cone = (!self.config.entry.is_empty())
             .then(|| {
                 symbols::ConeOfInfluence::compute(
@@ -281,6 +281,14 @@ impl Translator {
             None => None,
         };
         let mut report = report::ReportCollector::new(self.config.report.is_some());
+        if module_asm {
+            report.approximation(
+                UnsoundFeature::ModuleAsm,
+                "module-level inline asm",
+                None,
+                &Location::none(),
+            );
+        }
         let mut symbols = SymbolBuilder::default().build_reporting(
             &module,
             machine_model,
@@ -747,15 +755,21 @@ fn run_passes(module: &Module<'_>, passes: &str) -> Result<()> {
         .map_err(|err| anyhow!("--pre-passes `{passes}` produced invalid IR: {err}"))
 }
 
-fn reject_module_inline_asm(module: &Module<'_>) -> Result<()> {
-    if module_has_inline_asm(module) {
+/// Fail closed on module-level inline asm unless `--unsound=module-asm` ignores it; returns
+/// whether it is present (and ignored). Pruning to `--entry` does not make it dead: it may run
+/// code outside any call path, e.g. from `.init_array`.
+fn check_module_inline_asm(module: &Module<'_>, unsound: &UnsoundOptions) -> Result<bool> {
+    if !module_has_inline_asm(module) {
+        return Ok(false);
+    }
+    if !unsound.contains(UnsoundFeature::ModuleAsm) {
         return Err(Diagnostic::unsupported_feature(
             UnsupportedFeature::InlineAsm,
-            "unsupported LLVM feature: module-level inline asm",
+            "unsupported LLVM feature: module-level inline asm (--unsound=module-asm ignores it)",
         )
         .into());
     }
-    Ok(())
+    Ok(true)
 }
 
 fn module_has_inline_asm(module: &Module<'_>) -> bool {
@@ -1034,7 +1048,8 @@ mod tests {
         )
         .expect("failed to parse module asm");
 
-        let error = reject_module_inline_asm(&module).expect_err("module asm should be rejected");
+        let error = check_module_inline_asm(&module, &UnsoundOptions::default())
+            .expect_err("module asm should be rejected");
         let diagnostic = error
             .downcast_ref::<Diagnostic>()
             .expect("expected structured diagnostic");
