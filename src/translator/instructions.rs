@@ -4693,11 +4693,22 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         let indices = (1..instruction.get_num_operands())
             .map(|i| self.lower_operand(instruction, i))
             .collect::<Result<Vec<_>>>()?;
+        let mm = self.symbols.machine_model();
+        let index_width = Type::ssize_t().native_width(mm);
+        // A narrower index is sign-extended to the index width (a wider one truncated).
+        let offset = |index: Expr| -> Result<Expr> {
+            let index = if index.typ().native_width(mm) < index_width {
+                self.signed_view(index)?
+            } else {
+                index
+            };
+            Ok(index.cast_to(Type::ssize_t()))
+        };
 
         for (position, index) in indices.into_iter().enumerate() {
             if position == 0 {
                 if let Some((array, base_index)) = self.decayed_array_base(&base, &current_type) {
-                    let index = index.cast_to(Type::ssize_t());
+                    let index = offset(index)?;
                     let total_index = if base_index
                         .int_constant_value()
                         .is_some_and(|value| value == 0.into())
@@ -4709,7 +4720,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                     ptr = array.index(total_index).address_of();
                     continue;
                 }
-                ptr = ptr.index(index.cast_to(Type::ssize_t())).address_of();
+                ptr = ptr.index(offset(index)?).address_of();
                 continue;
             }
 
@@ -4744,10 +4755,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             })?;
             // After the initial pointer-step, later GEP indices descend into the pointee
             // structure, so we dereference before indexing into arrays or vectors.
-            ptr = ptr
-                .dereference()
-                .index(index.cast_to(Type::ssize_t()))
-                .address_of();
+            ptr = ptr.dereference().index(offset(index)?).address_of();
             current_type = elem_type;
         }
 
