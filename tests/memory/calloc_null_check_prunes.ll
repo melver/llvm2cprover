@@ -3,6 +3,7 @@
 ; expected = "VERIFICATION SUCCESSFUL"
 ; entry = "main"
 ; cbmc_flags = ["--no-malloc-may-fail"]
+; esbmc_skip = "ESBMC has no body for calloc in a CBMC binary"
 ; ---
 ;
 ; The allocation may fail and @init's memcpy operands are unknown. Symex prunes

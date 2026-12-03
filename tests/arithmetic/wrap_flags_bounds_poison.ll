@@ -2,6 +2,7 @@
 ; description = "A loop accumulator that grows keeps its nsw poison check"
 ; expected = "VERIFICATION FAILED"
 ; entry = "main"
+; esbmc_skip = "ESBMC never bounds the loop: its counter goes through the poison select of add nuw nsw"
 ; ---
 ;
 ; The phi grows by 2^29 per iteration, so its bound does not survive the fixpoint and the
