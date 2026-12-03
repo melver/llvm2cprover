@@ -71,7 +71,9 @@ pub struct InlineAsmSite<'a> {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InlineAsmDialect {
+    /// AT&T syntax, LLVM's default.
     Att,
+    /// Intel syntax (`inteldialect`).
     Intel,
 }
 
@@ -214,7 +216,7 @@ impl ContractMap {
 
     /// Find the model for an exact inline-assembly call-site match.
     ///
-    /// [`ContractMap::merge_manifest`] rejects overlapping rules, so at most one can match.
+    /// `ContractMap::merge_manifest` rejects overlapping rules, so at most one can match.
     pub fn inline_asm_model(&self, site: &InlineAsmSite<'_>) -> Option<&InlineAsmModel> {
         let mut matches = self.inline_asm.iter().filter(|entry| entry.matches(site));
         let first = matches.next();

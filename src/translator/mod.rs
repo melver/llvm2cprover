@@ -93,7 +93,9 @@ use self::symbols::SymbolBuilder;
 /// Where LLVM input should be loaded from.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TranslationInput {
+    /// A file on disk.
     Path(PathBuf),
+    /// Standard input.
     Stdin,
 }
 
@@ -113,18 +115,26 @@ pub struct Diagnostic {
 /// High-level kinds of translation diagnostics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DiagnosticKind {
+    /// An LLVM construct whose semantics cannot be preserved.
     UnsupportedFeature(UnsupportedFeature),
+    /// A global initializer that cannot be lowered.
     UnsupportedInitializer,
+    /// An LLVM type with no GOTO equivalent.
     UnsupportedType,
 }
 
 /// LLVM feature classes that currently fail closed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UnsupportedFeature {
+    /// A terminator or control-flow edge outside the supported subset.
     ControlFlow,
+    /// An instruction or operand.
     Instruction,
+    /// An intrinsic call.
     Intrinsic,
+    /// Inline assembly without a matching model.
     InlineAsm,
+    /// Variadic argument handling.
     VarArgs,
 }
 
@@ -153,16 +163,22 @@ pub struct JsonDiagnostic {
 /// Stable source-location fields exposed in JSON diagnostics.
 #[derive(Debug, Default, Serialize)]
 pub struct JsonLocation {
+    /// Source file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+    /// Enclosing source function.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function: Option<String>,
+    /// First line of the span.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_line: Option<u64>,
+    /// First column of the span.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_column: Option<u64>,
+    /// Last line of the span.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_line: Option<u64>,
+    /// Last column of the span.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_column: Option<u64>,
 }
