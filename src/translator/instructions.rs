@@ -2534,8 +2534,9 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             return Ok(true);
         }
 
-        // Optimizer annotations that return their first operand unchanged: branch weights,
-        // invariant-group and source annotations, a reassociation barrier, and a renaming copy.
+        // Intrinsics that return their first operand unchanged: branch weights, invariant-group
+        // and source annotations, a reassociation barrier, a renaming copy, and the address of a
+        // thread-local global (CBMC resolves the symbol to the current thread's copy).
         if [
             "llvm.expect.",
             "llvm.launder.invariant.group.",
@@ -2544,6 +2545,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             "llvm.annotation.",
             "llvm.arithmetic.fence.",
             "llvm.ssa.copy.",
+            "llvm.threadlocal.address.",
         ]
         .iter()
         .any(|prefix| callee_name.starts_with(prefix))

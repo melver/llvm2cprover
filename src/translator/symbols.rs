@@ -128,8 +128,10 @@ impl SymbolBuilder {
                     .map_err(|diag| diag.with_symbol(name.clone()))?,
             };
             self.insert_pending_aggregate_symbols(&mut symbols);
+            // CBMC gives each thread its own copy of a thread-local, set to the initializer.
             let mut symbol = Symbol::static_variable(name.clone(), name, typ, Location::none())
-                .with_is_extern(global.is_declaration());
+                .with_is_extern(global.is_declaration())
+                .with_is_thread_local(global.is_thread_local());
             symbol.set_is_static_const(global.is_constant());
             symbols.insert(symbol);
         }
