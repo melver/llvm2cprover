@@ -372,6 +372,11 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             InstructionOpcode::InsertElement => self.lower_insertelement(instruction, body),
             InstructionOpcode::ExtractElement => self.lower_extractelement(instruction, body),
             InstructionOpcode::ShuffleVector => self.lower_shufflevector(instruction, body),
+            // CBMC's default memory model is sequentially consistent, where a fence orders nothing
+            // further; under a weak model (`--mm`) dropping it only adds behaviors. Ordered atomic
+            // accesses are not fenced either, so emitting fences here alone would not make weak
+            // models precise.
+            InstructionOpcode::Fence => Ok(()),
             InstructionOpcode::AtomicRMW => self.lower_atomic_rmw(instruction, body),
             InstructionOpcode::AtomicCmpXchg => self.lower_atomic_cmpxchg(instruction, body),
             InstructionOpcode::ExtractValue => self.lower_extractvalue(instruction, body),

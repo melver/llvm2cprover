@@ -195,6 +195,10 @@ Unsupported approximations are opt-in by feature. The only current selector is
 automation should use explicit selectors. Every approximation actually taken is
 included in `--report` output.
 
+Concurrency is checked under CBMC's default sequentially consistent memory
+model: atomic accesses ignore their ordering, and `fence` lowers to a no-op,
+which is exact there (under a weak `--mm` model it only adds behaviors).
+
 ## Contracts
 
 Contracts keep their logic in ordinary compiled helper functions. TOML
