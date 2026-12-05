@@ -208,6 +208,7 @@ impl Translator {
         if let Some(passes) = self.config.pre_passes.as_deref() {
             run_passes(&module, passes)?;
         }
+        name_anonymous_values(&module);
         let mut contracts = contracts::load_contracts(&self.config.contracts)?;
         if self.config.enforce_contract.len() > 1 {
             bail!("exactly one --enforce-contract target may be selected per translation");
@@ -382,6 +383,7 @@ pub fn emit_asm_manifest(
     let bytes = read_input(&input)?;
     let context = Context::create();
     let module = parse_module(&context, &input, input_format, &bytes)?;
+    name_anonymous_values(&module);
     let contracts = contracts::load_contracts(contract_paths)?;
     asm_manifest::generate(&module, &contracts)
 }
@@ -755,6 +757,20 @@ fn parse_module<'ctx>(
             .create_module_from_ir(buffer)
             .map_err(|err| anyhow!("failed to parse LLVM IR: {err}")),
         InputFormat::Auto => unreachable!("input format should be resolved before parsing"),
+    }
+}
+
+/// Name unnamed globals and functions (such as UBSan's `@0` type descriptors) `.anon` so they do
+/// not share the empty symbol name; LLVM makes colliding names unique, and `--rename-prefix` still
+/// applies.
+fn name_anonymous_values(module: &Module<'_>) {
+    let functions = module
+        .get_functions()
+        .map(|function| function.as_global_value());
+    for global in module.get_globals().chain(functions) {
+        if global.get_name().is_empty() {
+            global.set_name(".anon");
+        }
     }
 }
 
