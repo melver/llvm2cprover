@@ -289,8 +289,8 @@ def esbmc_flags(cbmc_flags: tuple[str, ...]) -> list[str]:
             flags += [flag, next(remaining)]
         elif flag == "--no-standard-checks":
             standard = ["--no-bounds-check", "--no-pointer-check", "--no-div-by-zero-check"]
-        elif flag == "--pointer-check":
-            standard.remove("--no-pointer-check")
+        elif flag == "--pointer-check":  # already standard unless --no-standard-checks precedes
+            standard = [f for f in standard if f != "--no-pointer-check"]
         elif flag == "--memory-leak-check":
             flags.append(flag)
         elif flag != "--unwinding-assertions":  # ESBMC's default, as CBMC's
