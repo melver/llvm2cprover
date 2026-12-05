@@ -3682,7 +3682,8 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 };
                 as_void_ptr(lhs)?.same_object(as_void_ptr(rhs)?)
             }
-            "r_ok" => {
+            // CBMC checks `w_ok` and `rw_ok` exactly as `r_ok` (goto_check_c's `r_or_w_ok`).
+            "r_ok" | "w_ok" | "rw_ok" => {
                 let [ptr, size] = args else {
                     return Err(self
                         .unsupported_intrinsic(callee_name, "expects two arguments")
@@ -3696,6 +3697,31 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                         .into());
                 }
                 as_void_ptr(ptr)?.r_ok(size.clone().cast_to(Type::size_t()))
+            }
+            "isnanf" | "isnand" | "isinff" | "isinfd" | "isfinitef" | "isfinited" => {
+                let [x] = args else {
+                    return Err(self
+                        .unsupported_intrinsic(callee_name, "expects one argument")
+                        .with_location(loc)
+                        .into());
+                };
+                let (predicate, suffix) = builtin.split_at(builtin.len() - 1);
+                let typed = if suffix == "d" {
+                    x.typ().is_double()
+                } else {
+                    x.typ().is_float()
+                };
+                if !typed {
+                    return Err(self
+                        .unsupported_intrinsic(callee_name, "argument type does not match")
+                        .with_location(loc)
+                        .into());
+                }
+                match predicate {
+                    "isnan" => x.clone().is_nan(),
+                    "isinf" => x.clone().is_inf(),
+                    _ => x.clone().is_finite(),
+                }
             }
             "OBJECT_SIZE" => unary_ptr()?.object_size(),
             "POINTER_OBJECT" => unary_ptr()?.pointer_object(),
@@ -5462,14 +5488,13 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
     }
 }
 
-/// CBMC builtins that its C typechecker resolves to expressions (`do_special_functions` and the
-/// `r_ok`/`w_ok`/`rw_ok` handling in `c_typecheck_expr.cpp`) and that have no lowering in
-/// `try_lower_cprover_builtin`, so calls to them fail closed. Names without the `__CPROVER_`
-/// prefix.
+/// CBMC builtins that its C typechecker resolves to expressions (`do_special_functions` in
+/// `c_typecheck_expr.cpp`) and that have no lowering in `try_lower_cprover_builtin`, so calls to
+/// them fail closed. Names without the `__CPROVER_` prefix.
 #[rustfmt::skip]
 const UNLOWERED_EXPRESSION_BUILTINS: &[&str] = &[
     // Pointers and memory.
-    "w_ok", "rw_ok", "is_invalid_pointer", "LIVE_OBJECT", "WRITEABLE_OBJECT", "is_fresh",
+    "is_invalid_pointer", "LIVE_OBJECT", "WRITEABLE_OBJECT", "is_fresh",
     "pointer_equals", "pointer_in_range", "pointer_in_range_dfcc", "separate", "allocate",
     "buffer_size", "get_may", "get_must",
     // Contracts.
@@ -5479,9 +5504,9 @@ const UNLOWERED_EXPRESSION_BUILTINS: &[&str] = &[
     "is_cyclic_dll", "is_sentinel_dll",
     // Arithmetic and floating point.
     "abs", "labs", "llabs", "imaxabs", "fabs", "fabsf", "fabsl", "fma", "fmaf", "fmal", "fmod",
-    "fmodf", "fmodl", "remainder", "remainderf", "remainderl", "isnanf", "isnand", "isnanld",
-    "isinff", "isinfd", "isinfld", "isfinitef", "isfinited", "isfiniteld", "isnormalf",
-    "isnormald", "isnormalld", "signf", "signd", "signld", "inf", "inff", "infl", "fpclassify",
+    "fmodf", "fmodl", "remainder", "remainderf", "remainderl", "isnanld", "isinfld", "isfiniteld",
+    "isnormalf", "isnormald", "isnormalld", "signf", "signd", "signld", "inf", "inff", "infl",
+    "fpclassify",
     "round_to_integralf", "round_to_integrald", "round_to_integralld", "overflow_plus",
     "overflow_minus", "overflow_mult", "overflow_shl", "overflow_unary_minus",
     "saturating_plus", "saturating_minus",

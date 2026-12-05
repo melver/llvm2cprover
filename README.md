@@ -191,10 +191,12 @@ construct. In particular:
   and `invoke`-called targets
 - contract enforcement currently rejects input uses or definitions of `free`
 - void enforcement targets currently require `assigns = []`
-- CBMC builtins that CBMC's C frontend turns into expressions fail closed unless
-  lowered (`__CPROVER_same_object`, `r_ok`, `OBJECT_SIZE`, `POINTER_OBJECT`,
-  `POINTER_OFFSET` and `DYNAMIC_OBJECT` are); CBMC runtime functions such as
-  `__CPROVER_havoc_object` or the threading primitives stay ordinary calls
+- CBMC builtins that CBMC's C frontend turns into expressions fail closed,
+  except `__CPROVER_same_object`, `r_ok`, `w_ok`, `rw_ok`, `OBJECT_SIZE`,
+  `POINTER_OBJECT`, `POINTER_OFFSET`, `DYNAMIC_OBJECT`, and the `f` and `d`
+  forms of `isnan`, `isinf`, and `isfinite`; CBMC runtime functions
+  such as `__CPROVER_havoc_object` or the threading primitives stay ordinary
+  calls
 
 Unsupported approximations are opt-in by feature: `--unsound=varargs` ignores
 `va_start`, `va_end`, and `va_copy`; `--unsound=module-asm` ignores
