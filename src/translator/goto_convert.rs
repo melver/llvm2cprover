@@ -9,9 +9,11 @@
 //!
 //! - `return` sets the return value, kills every live local, and jumps to `END_FUNCTION`.
 //! - Leaving a block kills its locals (unless it ends in an unconditional jump), and a `goto`
-//!   kills the locals of every block it leaves. Labels may only appear outside nested blocks,
-//!   and no top-level declaration may follow a label or `goto`, so CBMC's scope tree reduces to a
-//!   stack and a `goto` always leaves every nested block and never enters a scope.
+//!   kills the locals of every block it leaves. Labels may only appear outside nested blocks, so
+//!   CBMC's scope tree reduces to a stack and a `goto` leaves every nested block. A backward
+//!   `goto` also kills the top-level declarations (dynamic allocas) after its target label; a
+//!   forward one past such a declaration does not declare it, unlike CBMC, as dominance keeps it
+//!   unused.
 //! - `nondet` is the only side effect expressions may contain; CBMC would hoist any other. CBMC
 //!   also splits a `?:`, `&&` or `||` with a `nondet` operand into control flow through a
 //!   temporary; keeping it inline is equivalent (symex draws a fresh value per evaluation) but
@@ -66,7 +68,6 @@ pub fn convert(symbols: &SymbolTable) -> Result<GotoFunctions> {
                 pending: Vec::new(),
                 labels: HashMap::new(),
                 scopes: Vec::new(),
-                scope_closed: false,
                 atomic: false,
             };
             let instructions = function
@@ -92,9 +93,7 @@ struct Function<'a> {
     pending: Vec<(usize, Dest)>,
     labels: HashMap<InternedString, usize>,
     /// Locals declared in each enclosing block, outermost first.
-    scopes: Vec<Vec<Expr>>,
-    /// A label or `goto` was seen, so top-level declarations would change scope structure.
-    scope_closed: bool,
+    scopes: Vec<Vec<(usize, Expr)>>,
     /// The whole body is one atomic section, which returns leave through its `ATOMIC_END`.
     atomic: bool,
 }
@@ -128,15 +127,13 @@ impl Function<'_> {
             }
             StmtBody::Assume { cond } => self.push(ASSUME, Irep::nil(), loc, Some(cond)),
             StmtBody::Decl { lhs, value } => {
-                if self.scope_closed && self.scopes.len() == 1 {
-                    bail!("declaration after a label or goto in the top-level block");
-                }
+                let at = self.instructions.len();
                 self.code(DECL, &Stmt::decl(lhs.clone(), None, loc));
                 if let Some(value) = value {
                     self.code(ASSIGN, &Stmt::assign(lhs.clone(), value.clone(), loc));
                 }
                 let scope = self.scopes.last_mut().expect("bodies are blocks");
-                scope.push(lhs.clone());
+                scope.push((at, lhs.clone()));
             }
             StmtBody::Block(stmts) => self.block(stmts, loc, false)?,
             StmtBody::AtomicBlock(stmts) => self.block(stmts, loc, true)?,
@@ -144,7 +141,12 @@ impl Function<'_> {
                 if value.is_some() {
                     self.code(SET_RETURN_VALUE, stmt);
                 }
-                let live: Vec<Expr> = self.scopes.iter().flatten().cloned().collect();
+                let live: Vec<Expr> = self
+                    .scopes
+                    .iter()
+                    .flatten()
+                    .map(|(_, local)| local.clone())
+                    .collect();
                 self.kill(&live, loc);
                 self.goto(Dest::End, loc);
             }
@@ -158,8 +160,14 @@ impl Function<'_> {
                 {
                     bail!("loop contracts on `goto {dest}` are not supported");
                 }
-                self.scope_closed = true;
-                let leaving: Vec<Expr> = self.scopes[1..].iter().flatten().cloned().collect();
+                // Only a backward jump has a known label; it also leaves the top-level
+                // declarations after that label, as in CBMC.
+                let label = self.labels.get(dest).copied().unwrap_or(usize::MAX);
+                let top_level = self.scopes[0].iter().filter(|&&(at, _)| at >= label);
+                let leaving: Vec<Expr> = top_level
+                    .chain(self.scopes[1..].iter().flatten())
+                    .map(|(_, local)| local.clone())
+                    .collect();
                 self.kill(&leaving, loc);
                 self.goto(Dest::Label(*dest), loc);
             }
@@ -170,14 +178,14 @@ impl Function<'_> {
                 if label.to_string().starts_with("__CPROVER_ASYNC_") {
                     bail!("thread-creation label `{label}` is not supported");
                 }
-                self.scope_closed = true;
+                // Recorded first, so a jump to the label from its own body counts as backward.
                 let start = self.instructions.len();
+                if self.labels.insert(*label, start).is_some() {
+                    bail!("duplicate label `{label}`");
+                }
                 self.stmt(body)?;
                 if self.instructions.len() == start {
                     self.push(SKIP, Irep::nil(), loc, None);
-                }
-                if self.labels.insert(*label, start).is_some() {
-                    bail!("duplicate label `{label}`");
                 }
                 self.instructions[start].labels.push(*label);
             }
@@ -291,6 +299,7 @@ impl Function<'_> {
         }
         let scope = self.scopes.pop().expect("pushed above");
         if !self.ends_in_jump() {
+            let scope: Vec<Expr> = scope.into_iter().map(|(_, local)| local).collect();
             self.kill(&scope, loc);
         }
         Ok(())
@@ -488,6 +497,31 @@ mod tests {
                 (GOTO, None, vec![0]),
                 (SKIP, Some(4), vec![]),
                 (DEAD, None, vec![]),
+                (END_FUNCTION, None, vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    fn backward_goto_kills_top_level_declarations_after_its_label() {
+        let loc = Location::None;
+        let local = |name: &str| Expr::symbol_expression(name, Type::signed_int(32));
+        let body = vec![
+            Stmt::decl(local("f::a"), None, loc),
+            Stmt::block(vec![], loc).with_label("L"),
+            Stmt::decl(local("f::b"), None, loc),
+            Stmt::block(vec![Stmt::goto("L", loc)], loc),
+        ];
+        let functions = convert_body(body, vec![]).unwrap();
+        // DECL a; L: SKIP; DECL b; DEAD b; GOTO L; END_FUNCTION: `a` precedes `L` and stays live.
+        assert_eq!(
+            shape(&functions),
+            vec![
+                (DECL, None, vec![]),
+                (SKIP, Some(1), vec![]),
+                (DECL, None, vec![]),
+                (DEAD, None, vec![]),
+                (GOTO, None, vec![1]),
                 (END_FUNCTION, None, vec![]),
             ]
         );

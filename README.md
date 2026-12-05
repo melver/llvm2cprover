@@ -181,6 +181,8 @@ construct. In particular:
 - `llvm.global_dtors` fail closed: they run after the entry returns
   (`llvm.global_ctors` run before it, in priority order)
 - unsupported LLVM intrinsics fail closed; a manifest `model` can stand in
+- an untracked `stackrestore` fails closed, as does a dynamic `alloca` in a
+  loop that no `stacksave` before it in its block restores on every iteration
 - non-assembly `callbr`, unwind-capable inline assembly, and overlapping
   inline-assembly mappings fail closed
 - contract replacement rejects address-taken targets, indirect uses, and

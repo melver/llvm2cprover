@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 use cprover_bindings::InternedString;
 use cprover_bindings::goto_program::{
-    BuiltinFn, Expr, ExprValue, Location, Stmt, SwitchCase, Symbol, SymbolTable, Type,
+    BuiltinFn, Expr, ExprValue, Location, Stmt, StmtBody, SwitchCase, Symbol, SymbolTable, Type,
     arithmetic_overflow_result_type,
 };
 use inkwell::AtomicRMWBinOp;
@@ -137,10 +137,8 @@ struct FunctionLowerer<'a, 'ctx, 'c> {
     poison: RefCell<Vec<(String, Type)>>,
     /// Number of `poison` locals created in this function, for unique names.
     poison_count: Cell<usize>,
-    // Stack of (stacksave value-ref key, VLA slot exprs allocated since that save).
-    // Innermost active save is last; stackrestore pops up to its matching entry and
-    // emits Stmt::dead for each tracked VLA slot.
-    stack_saves: Vec<(usize, Vec<Expr>)>,
+    /// The VLA object of each dynamic `alloca` lowered so far, for `stackrestore` to kill.
+    vla_slots: HashMap<usize, Expr>,
     /// Loop headers from [`analysis::lowering_order`], for [`analysis::may_wrap`].
     loop_headers: HashSet<LLVMBasicBlockRef>,
 }
@@ -180,7 +178,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             next_tmp: 0,
             poison: RefCell::new(Vec::new()),
             poison_count: Cell::new(0),
-            stack_saves: Vec::new(),
+            vla_slots: HashMap::new(),
             loop_headers: HashSet::new(),
         }
     }
@@ -213,7 +211,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         (blocks, self.loop_headers) = analysis::lowering_order(self.function);
         let mut body = Vec::new();
         for block in blocks {
-            body.push(self.lower_basic_block(block)?);
+            body.extend(self.lower_basic_block(block)?);
         }
         // Many SSA temps and hidden locals are only discovered while lowering instructions, so
         // collect the prologue after visiting every block. Otherwise recursive calls reuse one
@@ -246,7 +244,11 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         }
     }
 
-    fn lower_basic_block(&mut self, block: BasicBlock<'ctx>) -> Result<Stmt> {
+    /// Lower `block` into a labeled `Stmt::block`, split at the declaration of each dynamic
+    /// `alloca`: that declaration goes in the function's scope instead, because goto-convert
+    /// kills a block's declarations when control leaves it, while LLVM frees a dynamic `alloca`
+    /// only at `stackrestore` or return. (Static ones are declared in the prologue.)
+    fn lower_basic_block(&mut self, block: BasicBlock<'ctx>) -> Result<Vec<Stmt>> {
         self.current_block = Some(block);
         let mut body = Vec::new();
         for instruction in block.get_instructions() {
@@ -258,7 +260,49 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             self.declare_poison(&mut body, start, self.instruction_location(instruction));
         }
         self.current_block = None;
-        Ok(Stmt::block(body, self.block_location(block)).with_label(self.block_label(block)?))
+        let loc = self.block_location(block);
+        let label = self.block_label(block)?;
+        let symbol = |expr: &Expr| match expr.value() {
+            ExprValue::Symbol { identifier } => Some(*identifier),
+            _ => None,
+        };
+        let vla_id = |stmt: &Stmt| match stmt.body() {
+            StmtBody::Decl { lhs, .. } if matches!(lhs.typ(), Type::VariableArray { .. }) => {
+                symbol(lhs)
+            }
+            _ => None,
+        };
+        if !body.iter().any(|stmt| vla_id(stmt).is_some()) {
+            return Ok(vec![Stmt::block(body, loc).with_label(label)]);
+        }
+        // A VLA whose `stackrestore` is in this block stays in it: hoisting it would only make
+        // CBMC's goto-convert add declaration hops for the jumps past it.
+        let restored: HashSet<_> = (body.iter())
+            .filter_map(|stmt| match stmt.body() {
+                StmtBody::Dead(local) => symbol(local),
+                _ => None,
+            })
+            .collect();
+        let is_vla_decl = |stmt: &Stmt| vla_id(stmt).is_some_and(|id| !restored.contains(&id));
+        let close = |stmts: &mut Vec<Stmt>, part: Vec<Stmt>| {
+            let mut part = Stmt::block(part, loc);
+            if stmts.is_empty() {
+                part = part.with_label(label);
+            }
+            stmts.push(part);
+        };
+        let mut stmts = Vec::new();
+        let mut part = Vec::new();
+        for stmt in body {
+            if is_vla_decl(&stmt) {
+                close(&mut stmts, std::mem::take(&mut part));
+                stmts.push(stmt);
+            } else {
+                part.push(stmt);
+            }
+        }
+        close(&mut stmts, part);
+        Ok(stmts)
     }
 
     fn declare_phi_results(&mut self) -> Result<()> {
@@ -1106,21 +1150,21 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                     }
                 } else {
                     let count_expr = self.lower_operand(instruction, 0)?.cast_to(Type::size_t());
+                    self.check_alloca_scope(instruction)?;
                     // Exact VLA types refer to a named bound symbol, so materialize the runtime
                     // count in a hidden local before constructing the array type.
-                    let (size_local, size_name) = self.declare_hidden_local_at_point(
-                        body,
-                        "alloca_size",
-                        Type::size_t(),
-                        loc,
-                    );
+                    let (size_local, size_name) =
+                        self.hidden_local_symbol("alloca_size", Type::size_t(), loc);
+                    // Zero, not nondet, on paths that jump past the allocation to the VLA's DECL.
+                    let zero = Some(Type::size_t().zero());
+                    self.prologue
+                        .push(Stmt::decl(size_local.clone(), zero, loc));
                     body.push(Stmt::assign(size_local.clone(), count_expr, loc));
                     let vla_type = allocated.variable_array_of(size_name);
-                    let (slot, _) =
-                        self.declare_hidden_local_at_point(body, "alloca", vla_type, loc);
-                    if let Some((_, slots)) = self.stack_saves.last_mut() {
-                        slots.push(slot.clone());
-                    }
+                    let (slot, _) = self.hidden_local_symbol("alloca", vla_type, loc);
+                    body.push(Stmt::decl(slot.clone(), None, loc));
+                    self.vla_slots
+                        .insert(instruction.as_value_ref() as usize, slot.clone());
                     slot.array_to_ptr()
                 }
             }
@@ -1143,6 +1187,62 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             ptr.cast_to(result_type).with_location(loc),
         );
         Ok(())
+    }
+
+    /// A dynamic `alloca` is one VLA object, declared once in the function's scope; goto-convert
+    /// kills it on a backward jump past it, while LLVM gives each execution fresh memory until
+    /// `stackrestore` or return. That matches only if every cycle through the `alloca` passes a
+    /// `stackrestore` of a `stacksave` before it in its block, so fail closed otherwise.
+    fn check_alloca_scope(&self, alloca: InstructionValue<'ctx>) -> Result<()> {
+        let block = alloca.get_parent().expect("instruction in a block");
+        if !analysis::reaches(block, block) {
+            return Ok(());
+        }
+        let scoped = std::iter::successors(alloca.get_previous_instruction(), |i| {
+            i.get_previous_instruction()
+        })
+        .filter(|&i| analysis::is_intrinsic_call(i, "llvm.stacksave"))
+        .any(|save| {
+            let restores: Vec<_> = self.stack_restores(save).collect();
+            let cut: HashSet<_> = (restores.iter())
+                .map(|restore| restore.get_parent().expect("instruction in a block"))
+                .map(|restore| restore.as_mut_ptr())
+                .collect();
+            // A restore before the `alloca` in its block frees only what a later save covers.
+            restores
+                .iter()
+                .any(|&restore| analysis::follows_in_block(alloca, restore))
+                || !analysis::reaches_avoiding(block, block, |bb| cut.contains(&bb))
+        });
+        if scoped {
+            return Ok(());
+        }
+        Err(Diagnostic::unsupported_feature(
+            UnsupportedFeature::Instruction,
+            "unsupported dynamic alloca in a loop without a stacksave and stackrestore that free it \
+             on every iteration",
+        )
+        .with_symbol(self.function_name.clone())
+        .with_location(self.instruction_location(alloca))
+        .into())
+    }
+
+    /// The `stackrestore` calls of `save`.
+    fn stack_restores(
+        &self,
+        save: InstructionValue<'ctx>,
+    ) -> impl Iterator<Item = InstructionValue<'ctx>> {
+        self.function
+            .get_basic_blocks()
+            .into_iter()
+            .flat_map(|block| block.get_instructions())
+            .filter(move |&i| {
+                analysis::is_intrinsic_call(i, "llvm.stackrestore")
+                    && i.get_operand(0)
+                        .and_then(|op| op.value())
+                        .and_then(analysis::stack_save)
+                        == Some(save)
+            })
     }
 
     fn lower_load(
@@ -2898,25 +2998,41 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         }
 
         if callee_name.starts_with("llvm.stacksave") {
-            let key = instruction.as_value_ref() as usize;
-            self.stack_saves.push((key, vec![]));
             // Opaque scope token used only by stackrestore; null keeps the SSA value defined.
             self.assign_result(instruction, body, Type::void_pointer().null())?;
             return Ok(true);
         }
 
         if callee_name.starts_with("llvm.stackrestore") {
-            let save_key = instruction
+            let Some(save) = instruction
                 .get_operand(0)
                 .and_then(|op| op.value())
-                .map(|v| v.as_value_ref() as usize);
-            if let Some(key) = save_key {
-                // rposition handles non-LIFO restores; for well-nested scopes it's always last.
-                if let Some(pos) = self.stack_saves.iter().rposition(|(k, _)| *k == key) {
-                    for slot in self.stack_saves.drain(pos..).flat_map(|(_, slots)| slots) {
-                        body.push(Stmt::dead(slot, loc));
-                    }
-                }
+                .and_then(analysis::stack_save)
+            else {
+                return Err(self
+                    .unsupported_intrinsic(callee_name, "operand is not a known llvm.stacksave")
+                    .with_location(loc)
+                    .into());
+            };
+            // Kill every dynamic `alloca` that may run between `save` and this restore: killing
+            // one that did not only adds false alarms, while missing one would hide a use after
+            // the restore.
+            let allocas = self.function.get_basic_blocks().into_iter();
+            let allocas = allocas
+                .flat_map(|block| block.get_instructions())
+                .filter(|&i| {
+                    analysis::is_dynamic_alloca(i)
+                        && analysis::runs_between(save, i, instruction)
+                        && analysis::runs_between(i, instruction, save)
+                });
+            for alloca in allocas.collect::<Vec<_>>() {
+                let Some(slot) = self.vla_slots.get(&(alloca.as_value_ref() as usize)) else {
+                    return Err(self
+                        .unsupported_intrinsic(callee_name, "lowered before an alloca it frees")
+                        .with_location(loc)
+                        .into());
+                };
+                body.push(Stmt::dead(slot.clone(), loc));
             }
             return Ok(true);
         }
@@ -4881,20 +4997,6 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         let (expr, _) = self.hidden_local_symbol(stem, typ, location);
         self.prologue.push(Stmt::decl(expr.clone(), None, location));
         expr
-    }
-
-    fn declare_hidden_local_at_point(
-        &mut self,
-        body: &mut Vec<Stmt>,
-        stem: &str,
-        typ: Type,
-        location: Location,
-    ) -> (Expr, InternedString) {
-        // Some lowering paths need both the expression and the raw symbol identifier so the same
-        // name can be referenced from a generated type, e.g. a VLA bound.
-        let (expr, identifier) = self.hidden_local_symbol(stem, typ, location);
-        body.push(Stmt::decl(expr.clone(), None, location));
-        (expr, identifier)
     }
 
     fn hidden_local_symbol(

@@ -27,7 +27,10 @@ use inkwell::llvm_sys::core::{
 use inkwell::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMTypeRef, LLVMValueRef};
 use inkwell::llvm_sys::target::{LLVMABISizeOfType, LLVMOffsetOfElement};
 use inkwell::targets::TargetData;
-use inkwell::values::{AsValueRef, FunctionValue, GlobalValue, InstructionValue};
+use inkwell::values::{
+    AsValueRef, BasicValue, BasicValueEnum, FunctionValue, GlobalValue, InstructionOpcode,
+    InstructionValue,
+};
 
 /// The reachable blocks of `function` in RPO, rearranged so that each natural loop is contiguous
 /// with its header first. This is the order blocks are lowered in.
@@ -50,14 +53,8 @@ pub(super) fn lowering_order(
     let succs: Vec<Vec<usize>> = rpo
         .iter()
         .map(|bb| {
-            let term = unsafe { LLVMGetBasicBlockTerminator(bb.as_mut_ptr()) };
-            let n_succs = if term.is_null() {
-                0
-            } else {
-                unsafe { LLVMGetNumSuccessors(term) }
-            };
-            (0..n_succs)
-                .filter_map(|i| unsafe { BasicBlock::new(LLVMGetSuccessor(term, i)) })
+            successors(bb.as_mut_ptr())
+                .filter_map(|succ| unsafe { BasicBlock::new(succ) })
                 .filter_map(|succ| index.get(&succ).copied())
                 .collect()
         })
@@ -73,6 +70,44 @@ pub(super) fn lowering_order(
         .map(|i| rpo[i])
         .collect();
     (order, headers)
+}
+
+/// The successors of `bb`.
+fn successors(bb: LLVMBasicBlockRef) -> impl Iterator<Item = LLVMBasicBlockRef> {
+    let term = unsafe { LLVMGetBasicBlockTerminator(bb) };
+    let n_succs = if term.is_null() {
+        0
+    } else {
+        unsafe { LLVMGetNumSuccessors(term) }
+    };
+    (0..n_succs).map(move |i| unsafe { LLVMGetSuccessor(term, i) })
+}
+
+/// Whether a path of at least one edge leads from `from` to `to` without entering a block
+/// matching `avoid` before `to`.
+pub(super) fn reaches_avoiding(
+    from: BasicBlock<'_>,
+    to: BasicBlock<'_>,
+    avoid: impl Fn(LLVMBasicBlockRef) -> bool,
+) -> bool {
+    let mut visited = HashSet::new();
+    let mut work = vec![from.as_mut_ptr()];
+    while let Some(bb) = work.pop() {
+        for succ in successors(bb) {
+            if succ == to.as_mut_ptr() {
+                return true;
+            }
+            if !avoid(succ) && visited.insert(succ) {
+                work.push(succ);
+            }
+        }
+    }
+    false
+}
+
+/// Whether a path of at least one edge leads from `from` to `to`.
+pub(super) fn reaches(from: BasicBlock<'_>, to: BasicBlock<'_>) -> bool {
+    reaches_avoiding(from, to, |_| false)
 }
 
 /// The reachable blocks of `function` in reverse post-order (RPO).
@@ -916,6 +951,98 @@ fn constant_values(value: LLVMValueRef) -> Option<Vec<u64>> {
         .into_iter()
         .map(|lane| lane.map(|lane| unsafe { LLVMConstIntGetZExtValue(lane) }))
         .collect()
+}
+
+/// Whether `instruction` is a call to an intrinsic whose name starts with `prefix`.
+pub(super) fn is_intrinsic_call(instruction: InstructionValue<'_>, prefix: &str) -> bool {
+    instruction.get_opcode() == InstructionOpcode::Call
+        && super::direct_callee(instruction)
+            .is_some_and(|callee| callee.get_name().to_bytes().starts_with(prefix.as_bytes()))
+}
+
+/// Whether `instruction` is an `alloca` with a non-constant element count.
+pub(super) fn is_dynamic_alloca(instruction: InstructionValue<'_>) -> bool {
+    instruction.get_opcode() == InstructionOpcode::Alloca
+        && instruction
+            .get_operand(0)
+            .and_then(|count| count.value())
+            .is_some_and(|count| {
+                count.is_int_value()
+                    && count
+                        .into_int_value()
+                        .get_zero_extended_constant()
+                        .is_none()
+            })
+}
+
+/// Whether `later` follows `earlier` in their block.
+pub(super) fn follows_in_block(earlier: InstructionValue<'_>, later: InstructionValue<'_>) -> bool {
+    std::iter::successors(earlier.get_next_instruction(), |i| i.get_next_instruction())
+        .any(|i| i == later)
+}
+
+/// Whether a path leads from `earlier` to `later` without executing `stop` in between.
+pub(super) fn runs_between(
+    earlier: InstructionValue<'_>,
+    later: InstructionValue<'_>,
+    stop: InstructionValue<'_>,
+) -> bool {
+    let rest = std::iter::successors(earlier.get_next_instruction(), |i| i.get_next_instruction());
+    if rest.take_while(|&i| i != stop).any(|i| i == later) {
+        return true;
+    }
+    // A path leaving the block of `earlier` passes a `stop` after it; one entering the block of
+    // `later` passes a `stop` before it; one re-entering the block of `stop` passes `stop`.
+    if follows_in_block(earlier, stop) || follows_in_block(stop, later) {
+        return false;
+    }
+    let (Some(from), Some(to), Some(cut)) =
+        (earlier.get_parent(), later.get_parent(), stop.get_parent())
+    else {
+        return false;
+    };
+    reaches_avoiding(from, to, |bb| bb == cut.as_mut_ptr())
+}
+
+/// The `llvm.stacksave` a `stackrestore` operand comes from: the call itself, or a load from an
+/// `-O0` stack slot that only ever holds that call's result.
+pub(super) fn stack_save(value: BasicValueEnum<'_>) -> Option<InstructionValue<'_>> {
+    let instruction = value.as_instruction_value()?;
+    if is_intrinsic_call(instruction, "llvm.stacksave") {
+        return Some(instruction);
+    }
+    if instruction.get_opcode() != InstructionOpcode::Load {
+        return None;
+    }
+    let slot = instruction.get_operand(0)?.value()?;
+    if slot.as_instruction_value()?.get_opcode() != InstructionOpcode::Alloca {
+        return None;
+    }
+    // Every use must be a load from or a store to the slot, so nothing else can overwrite it.
+    let mut stored = None;
+    let mut next = slot.get_first_use();
+    while let Some(slot_use) = next {
+        next = slot_use.get_next_use();
+        // `AnyValueEnum` classifies a load by its type, so test for an instruction directly.
+        let user = slot_use.get_user().as_value_ref();
+        if unsafe { LLVMIsAInstruction(user) }.is_null() {
+            return None;
+        }
+        let user = unsafe { InstructionValue::new(user) };
+        let operand = |index| user.get_operand(index).and_then(|op| op.value());
+        match user.get_opcode() {
+            InstructionOpcode::Load => {}
+            InstructionOpcode::Call if is_intrinsic_call(user, "llvm.lifetime.") => {}
+            InstructionOpcode::Store if operand(1) == Some(slot) && operand(0) != Some(slot) => {
+                if stored.replace(operand(0)?).is_some() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let save = stored?.as_instruction_value()?;
+    is_intrinsic_call(save, "llvm.stacksave").then_some(save)
 }
 
 #[cfg(test)]
