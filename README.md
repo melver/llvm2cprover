@@ -159,9 +159,10 @@ By default the `.goto` file holds structured function bodies in its symbol
 table, which CBMC (and `goto-cc`) goto-convert on load. `--goto-convert` also
 emits the converted instruction lists, which other consumers require; CBMC
 then uses them as they are. `--esbmc` implies `--goto-convert` for
-[ESBMC](https://github.com/esbmc/esbmc) (8.x or later reads CBMC binaries) and
-rejects `--enforce-contract`, whose frame checking needs CBMC's DFCC pass.
-ESBMC needs the entry point named explicitly:
+[ESBMC](https://github.com/esbmc/esbmc) (8.x or later reads CBMC binaries). It
+rejects `--enforce-contract` (frame checking needs CBMC's DFCC pass) and
+`llvm.global_ctors` (ESBMC ignores CBMC constructor functions). Pass
+`--function` explicitly to ESBMC:
 
 ```sh
 llvm2cprover --esbmc example.bc -o example.goto
@@ -177,6 +178,8 @@ construct. In particular:
   mappings can route it to compiled model functions
 - module-level inline assembly fails closed, even with `--entry`: it may run
   code outside any call path (e.g. from `.init_array`)
+- `llvm.global_dtors` fail closed: they run after the entry returns
+  (`llvm.global_ctors` run before it, in priority order)
 - unsupported LLVM intrinsics fail closed; a manifest `model` can stand in
 - non-assembly `callbr`, unwind-capable inline assembly, and overlapping
   inline-assembly mappings fail closed
@@ -193,10 +196,10 @@ construct. In particular:
 
 Unsupported approximations are opt-in by feature: `--unsound=varargs` ignores
 `va_start`, `va_end`, and `va_copy`; `--unsound=module-asm` ignores
-module-level inline assembly. Bare
-`--unsound` enables all available approximations and prints a warning;
-automation should use explicit selectors. Every approximation actually taken is
-included in `--report` output.
+module-level inline assembly; `--unsound=global-dtors` ignores
+`llvm.global_dtors`. Bare `--unsound` enables all available approximations and
+prints a warning; automation should use explicit selectors. Every approximation
+actually taken is included in `--report` output.
 
 Concurrency is checked under CBMC's default sequentially consistent memory
 model: atomic accesses ignore their ordering, and `fence` lowers to a no-op,

@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::{fs, io::Read};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use cprover_bindings::goto_program::Location;
+use cprover_bindings::goto_program::{Location, Type};
 use cprover_bindings::irep::goto_binary_serde::write_goto_binary_file_with_functions;
 use inkwell::context::Context;
 use inkwell::llvm_sys::LLVMAtomicOrdering;
@@ -57,6 +57,7 @@ mod goto_convert;
 pub mod instructions;
 mod rename;
 mod report;
+mod structors;
 pub mod symbols;
 pub mod types;
 
@@ -211,6 +212,9 @@ impl Translator {
         if self.config.enforce_contract.len() > 1 {
             bail!("exactly one --enforce-contract target may be selected per translation");
         }
+        if self.config.esbmc && !self.config.enforce_contract.is_empty() {
+            bail!("--esbmc does not support --enforce-contract, which needs CBMC's DFCC pass");
+        }
         let resolved_machine_model =
             util::resolve_machine_model_kind(&module, self.config.machine_model)?;
         let machine_model = util::machine_model_for(&module, resolved_machine_model);
@@ -232,12 +236,26 @@ impl Translator {
             return Ok(());
         }
         let module_asm = check_module_inline_asm(&module, &self.config.unsound)?;
+        let global_dtors = structors::check_global_dtors(&module, &self.config.unsound)?;
+        let global_ctors = structors::lower_global_ctors(
+            &module,
+            self.config.rename_prefix.as_deref().unwrap_or_default(),
+        )?;
+        if global_ctors.is_some() && self.config.esbmc {
+            return Err(Diagnostic::unsupported_feature(
+                UnsupportedFeature::Instruction,
+                "unsupported for ESBMC: llvm.global_ctors (ESBMC does not run CBMC constructors)",
+            )
+            .into());
+        }
         let cone = (!self.config.entry.is_empty())
             .then(|| {
+                let mut entry = self.config.entry.clone();
+                entry.extend(global_ctors.clone());
                 symbols::ConeOfInfluence::compute(
                     &module,
                     &contracts,
-                    &self.config.entry,
+                    &entry,
                     &self.config.replace_with_contract,
                     &self.config.enforce_contract,
                 )
@@ -289,6 +307,14 @@ impl Translator {
                 &Location::none(),
             );
         }
+        if global_dtors {
+            report.approximation(
+                UnsoundFeature::GlobalDtors,
+                "llvm.global_dtors",
+                None,
+                &Location::none(),
+            );
+        }
         let mut symbols = SymbolBuilder::default().build_reporting(
             &module,
             machine_model,
@@ -318,8 +344,14 @@ impl Translator {
             }
             symbols.lookup_mut("free").expect("builtin free").name = UNUSED_FREE.into();
         }
+        if let Some(name) = global_ctors {
+            symbols
+                .lookup_mut(name.as_str())
+                .expect("synthesized above")
+                .typ = Type::code(vec![], Type::constructor());
+        }
         symbols::add_missing_parameter_symbols(&mut symbols);
-        let functions = if self.config.goto_convert {
+        let functions = if self.config.goto_convert || self.config.esbmc {
             goto_convert::convert(&symbols)?
         } else {
             Vec::new()

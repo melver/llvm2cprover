@@ -1117,3 +1117,21 @@ entry:
         let _ = fs::remove_file(path);
     }
 }
+
+#[test]
+fn esbmc_rejects_global_ctors() {
+    // ESBMC does not run CBMC constructor functions, so they would be silently skipped.
+    let input = input_file(concat!(
+        "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] ",
+        "[{ i32, ptr, ptr } { i32 65535, ptr @init, ptr null }]\n",
+        "define internal void @init() {\n  ret void\n}\n",
+    ));
+    let output = Command::new(env!("CARGO_BIN_EXE_llvm2cprover"))
+        .args(["--esbmc", "-o", "/dev/null"])
+        .arg(&input)
+        .output()
+        .expect("failed to run llvm2cprover");
+    let _ = fs::remove_file(&input);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("llvm.global_ctors"));
+}

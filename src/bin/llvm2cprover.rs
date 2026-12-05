@@ -48,6 +48,7 @@ enum CliUnsoundFeature {
     All,
     Varargs,
     ModuleAsm,
+    GlobalDtors,
 }
 
 impl From<CliMachineModel> for MachineModel {
@@ -136,7 +137,8 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["emit_llvm", "emit_asm_manifest"])]
     goto_convert: bool,
 
-    /// Emit GOTO for ESBMC: implies --goto-convert; contract enforcement needs CBMC's DFCC.
+    /// Emit GOTO for ESBMC: implies --goto-convert; rejects contract enforcement (needs CBMC's
+    /// DFCC) and llvm.global_ctors (ESBMC ignores them).
     #[arg(long, conflicts_with_all = ["emit_llvm", "emit_asm_manifest", "enforce_contract"])]
     esbmc: bool,
 
@@ -205,6 +207,7 @@ fn main() -> std::process::ExitCode {
             CliUnsoundFeature::All => None,
             CliUnsoundFeature::Varargs => Some(UnsoundFeature::VarArgs),
             CliUnsoundFeature::ModuleAsm => Some(UnsoundFeature::ModuleAsm),
+            CliUnsoundFeature::GlobalDtors => Some(UnsoundFeature::GlobalDtors),
         }))
     };
     let config = Config {
@@ -220,7 +223,8 @@ fn main() -> std::process::ExitCode {
         unsound,
         report: cli.report,
         fp_groups: cli.fp_groups,
-        goto_convert: cli.goto_convert || cli.esbmc,
+        goto_convert: cli.goto_convert,
+        esbmc: cli.esbmc,
         pre_passes: cli.pre_passes,
     };
 

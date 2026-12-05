@@ -64,17 +64,20 @@ pub enum UnsoundFeature {
     /// Ignore module-level inline assembly, which may define symbols or run code (e.g. from
     /// `.init_array`) outside any call path.
     ModuleAsm,
+    /// Ignore `llvm.global_dtors`, which run after the entry returns.
+    GlobalDtors,
 }
 
 impl UnsoundFeature {
     /// Every approximation class implemented by this version of llvm2cprover.
-    pub const ALL: &'static [UnsoundFeature] = &[Self::VarArgs, Self::ModuleAsm];
+    pub const ALL: &'static [UnsoundFeature] = &[Self::VarArgs, Self::ModuleAsm, Self::GlobalDtors];
 
     /// Stable command-line and report name for this approximation class.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::VarArgs => "varargs",
             Self::ModuleAsm => "module-asm",
+            Self::GlobalDtors => "global-dtors",
         }
     }
 }
@@ -177,6 +180,9 @@ pub struct Config {
     /// Also emit goto-converted function bodies (CBMC's `goto_convert`), as consumers other than
     /// CBMC, notably ESBMC, require. CBMC uses them instead of converting on load.
     pub goto_convert: bool,
+    /// Target ESBMC: implies `goto_convert`, and rejects `enforce_contract` (which needs CBMC's
+    /// DFCC pass) and `llvm.global_ctors` (which ESBMC ignores).
+    pub esbmc: bool,
     /// LLVM pass pipeline (`opt -passes=` syntax, e.g. `sroa`) run on the parsed module before
     /// any other step.
     ///
@@ -235,5 +241,26 @@ mod tests {
 
         fs::remove_file(input).expect("failed to remove temporary LLVM IR file");
         fs::remove_file(path).expect("failed to remove temporary goto file");
+    }
+
+    #[test]
+    fn esbmc_rejects_contract_enforcement() {
+        let input =
+            std::env::temp_dir().join(format!("llvm2cprover-esbmc-{}.ll", std::process::id()));
+        fs::write(&input, "define void @f() {\nentry:\n  ret void\n}\n")
+            .expect("failed to write temporary LLVM IR input");
+        let result = translate(
+            TranslationInput::Path(input.clone()),
+            Config {
+                esbmc: true,
+                enforce_contract: BTreeSet::from(["f".to_owned()]),
+                ..Config::default()
+            },
+        );
+        fs::remove_file(input).expect("failed to remove temporary LLVM IR file");
+        let error = result
+            .expect_err("--esbmc with --enforce-contract")
+            .to_string();
+        assert!(error.contains("--esbmc"), "{error}");
     }
 }
