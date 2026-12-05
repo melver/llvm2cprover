@@ -2,6 +2,7 @@
 ; description = "llvm.maximum/minimum(num) return a quiet NaN for signaling NaN inputs"
 ; expected = "VERIFICATION SUCCESSFUL"
 ; entry = "main"
+; esbmc_skip = "ESBMC 8.6 aborts in Bitwuzla on a NaN bit-pattern conversion"
 ; ---
 ;
 ; LangRef: a NaN result is the preferred NaN or a quieted input payload, so the

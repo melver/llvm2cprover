@@ -2,6 +2,7 @@
 ; description = "f32 constants keep their exact bits, including a signaling NaN"
 ; expected = "VERIFICATION SUCCESSFUL"
 ; entry = "main"
+; esbmc_skip = "ESBMC mis-evaluates byte_extract of NaN"
 ; ---
 ;
 ; LLVM spells f32 constants in double format; converting through f64 and back

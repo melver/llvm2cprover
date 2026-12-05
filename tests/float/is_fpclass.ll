@@ -2,6 +2,7 @@
 ; description = "llvm.is.fpclass tests each of the ten IEEE classes, lane-wise for vectors"
 ; expected = "VERIFICATION SUCCESSFUL"
 ; entry = "main"
+; esbmc_skip = "ESBMC 8.6 aborts in Bitwuzla on a NaN bit-pattern conversion"
 ; ---
 
 declare i1 @llvm.is.fpclass.f64(double, i32)

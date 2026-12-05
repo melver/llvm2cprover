@@ -5,6 +5,7 @@
 ; description = "invariant-group, annotation, arithmetic-fence and ssa.copy intrinsics return their operand"
 ; expected = "VERIFICATION SUCCESSFUL"
 ; entry = "test"
+; esbmc_skip = "ESBMC mis-evaluates byte_extract of NaN"
 ; cbmc_flags = ["--pointer-check"]
 ; ---
 
