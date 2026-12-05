@@ -2304,7 +2304,12 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
     ) -> Result<()> {
         let arguments = self.cast_call_arguments(&function, arguments, loc)?;
         let arguments = self.annotate_allocation_size(instruction, arguments);
-        if instruction.get_type().is_void_type() {
+        // An unused result of an indirect call gets no left-hand side either: CBMC's
+        // function-pointer removal admits a void candidate only for a call without one.
+        let indirect = !matches!(function.value(), ExprValue::Symbol { .. });
+        if instruction.get_type().is_void_type()
+            || (indirect && instruction.get_first_use().is_none())
+        {
             body.push(Stmt::function_call(None, function, arguments, loc));
             return Ok(());
         }
