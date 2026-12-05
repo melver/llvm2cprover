@@ -526,22 +526,22 @@ impl GlobalLowerer {
         if is_byte_gep {
             let n = indexes
                 .first()
-                .map(|&idx| self.constant_index(symbol, idx))
+                .map(|&idx| self.constant_index(symbol, idx, symbols))
                 .transpose()?
                 .unwrap_or(0);
             let char_ptr = current.address_of().cast_to(Type::c_char().to_pointer());
             let result = if n == 0 {
                 char_ptr
             } else {
-                char_ptr.plus(Expr::int_constant(n as u64, Type::ssize_t()))
+                char_ptr.plus(Expr::int_constant(n, Type::ssize_t()))
             };
             return Ok(result.with_location(*location).cast_to(typ.clone()));
         }
 
         for (position, index) in indexes.iter().enumerate() {
-            let index = self.constant_index(symbol, *index)?;
+            let index = self.constant_index(symbol, *index, symbols)?;
             let current_type = current.typ().clone();
-            let idx_expr = Expr::int_constant(index as u64, Type::ssize_t());
+            let idx_expr = Expr::int_constant(index, Type::ssize_t());
 
             if position == 0 {
                 if index == 0 {
@@ -561,7 +561,9 @@ impl GlobalLowerer {
 
             if current_type.is_array_like() || current_type.is_vector() {
                 current = current.index(idx_expr);
-            } else if current_type.is_struct_like() {
+            } else if current_type.is_struct_like()
+                && let Ok(index) = u32::try_from(index)
+            {
                 current = current.member(format!("field{index}"), symbols);
             } else {
                 return Err(self.unsupported(
@@ -649,22 +651,22 @@ impl GlobalLowerer {
         }
     }
 
+    /// A constant GEP index, sign-extended or truncated to the pointer width as LLVM does to the
+    /// index width (on ILP32, `2^32 + 4` is `4`).
     fn constant_index<'ctx>(
         &self,
         symbol: &str,
         value: BasicValueEnum<'ctx>,
-    ) -> std::result::Result<u32, Diagnostic> {
+        symbols: &SymbolTable,
+    ) -> std::result::Result<i64, Diagnostic> {
         let BasicValueEnum::IntValue(value) = value else {
             return Err(self.unsupported(symbol, "expected integer constant GEP index"));
         };
         let index = value
             .get_sign_extended_constant()
             .ok_or_else(|| self.unsupported(symbol, "expected constant GEP index"))?;
-        if index < 0 {
-            return Err(self.unsupported(symbol, "unsupported negative constant GEP index"));
-        }
-        u32::try_from(index)
-            .map_err(|_| self.unsupported(symbol, "constant GEP index out of range"))
+        let shift = 64 - symbols.machine_model().pointer_width;
+        Ok(index << shift >> shift)
     }
 }
 
