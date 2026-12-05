@@ -128,6 +128,23 @@ impl SymbolBuilder {
                     .map_err(|diag| diag.with_symbol(name.clone()))?,
             };
             self.insert_pending_aggregate_symbols(&mut symbols);
+            if let Some(seeded) = symbols.lookup(name.as_str()) {
+                // CBMC seeds globals such as `__CPROVER_rounding_mode`; a declaration names one.
+                // LLVM integers are signless, so any bit-vector integer of the same width matches.
+                let mm = symbols.machine_model();
+                let width = |t: &Type| t.is_integer().then(|| t.native_width(mm)).flatten();
+                let compatible = seeded.typ == typ
+                    || (width(&seeded.typ).is_some_and(|w| width(&typ) == Some(w))
+                        && seeded.typ.is_c_bool() == typ.is_c_bool());
+                let is_variable = name.starts_with("__CPROVER_")
+                    && seeded.is_static_lifetime
+                    && !seeded.is_type
+                    && seeded.is_thread_local == global.is_thread_local();
+                if global.is_declaration() && is_variable && compatible {
+                    continue;
+                }
+                bail!("global `{name}` collides with a predeclared runtime symbol");
+            }
             // CBMC gives each thread its own copy of a thread-local, set to the initializer.
             let mut symbol = Symbol::static_variable(name.clone(), name, typ, Location::none())
                 .with_is_extern(global.is_declaration())
