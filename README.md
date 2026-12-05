@@ -169,6 +169,49 @@ llvm2cprover --esbmc example.bc -o example.goto
 esbmc --binary example.goto --function main
 ```
 
+## Semantics
+
+llvm2cprover verifies the LLVM module, not its source. The GOTO program follows
+the [LLVM Language Reference](https://llvm.org/docs/LangRef.html) for the
+module's target and data layout; where CBMC's C frontend reads the same source
+differently, LLVM semantics win.
+
+Undefined functions outside CBMC's built-in library return nondet values and
+have no other effect; `--report` lists them.
+
+Undefined behavior follows LLVM's split:
+
+- Immediate undefined behavior fails a property: CBMC's standard checks catch
+  invalid memory accesses and division by zero or overflow; `unreachable`,
+  `llvm.trap`, and `llvm.ubsantrap` lower to failing assertions.
+- `poison` and `undef` are fresh nondet values, and `freeze` is the identity.
+  LLVM permits every explored execution, but undefined behavior triggered only
+  by `poison` (such as branching on it) goes unreported. `undef` and
+  `poison` global initializers lower to zero, matching LLVM codegen.
+
+Atomic accesses ignore their memory ordering, and `fence` lowers to a no-op.
+That is exact under CBMC's default sequentially consistent memory model and
+over-approximates behaviors under weaker `--mm` models.
+
+Known divergences from CBMC on C sources:
+
+- Signed overflow outside division, out-of-range shifts, and out-of-range
+  float-to-integer conversions produce `poison` rather than failing a check
+  (Clang lowers them to `nsw` arithmetic, shift instructions, and
+  `fptosi`/`fptoui`). Compile with
+  `-fsanitize=signed-integer-overflow,shift,float-cast-overflow
+  -fsanitize-trap=all` to check them.
+- Fixed-size block-scoped locals stay live until function return: Clang
+  allocates them in the entry block, and llvm2cprover drops lifetime markers.
+- Integer widths, layout, and byte order come from the data layout; CBMC's
+  `--16`, `--32`, and `--big-endian` do not apply. Compile for the target
+  instead.
+
+To check these semantics, differential fuzzing compares CBMC on Csmith-generated
+programs against native execution (see
+[CONTRIBUTING.md](CONTRIBUTING.md#fuzzing-optional)). Csmith generates defined
+programs, so fuzzing covers defined behavior; the test suite covers the checks.
+
 ## Soundness and limitations
 
 Translation fails when llvm2cprover cannot preserve the semantics of an LLVM
@@ -204,10 +247,6 @@ module-level inline assembly; `--unsound=global-dtors` ignores
 `llvm.global_dtors`. Bare `--unsound` enables all available approximations and
 prints a warning; automation should use explicit selectors. Every approximation
 actually taken is included in `--report` output.
-
-Concurrency is checked under CBMC's default sequentially consistent memory
-model: atomic accesses ignore their ordering, and `fence` lowers to a no-op,
-which is exact there (under a weak `--mm` model it only adds behaviors).
 
 ## Contracts
 
