@@ -5520,6 +5520,8 @@ fn failure_hook(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
         "llvm.trap" => Some(("trap", "llvm.trap")),
         "llvm.debugtrap" => Some(("trap", "llvm.debugtrap")),
+        // `-fsanitize-trap`: the check kind operand is ignored; the location identifies it.
+        "llvm.ubsantrap" => Some(("trap", "llvm.ubsantrap")),
         // glibc/musl `<assert.h>`. CBMC special-cases calls to it by name and requires a
         // string literal argument, so the call must never be emitted as-is.
         "__assert_fail" => Some(("assertion", "C assert failure")),
