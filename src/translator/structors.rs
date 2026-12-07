@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The llvm2cprover Authors
 
-//! Global constructors and destructors (`llvm.global_ctors` / `llvm.global_dtors`).
+//! Global constructors and destructors: `llvm.global_ctors` / `llvm.global_dtors` and the ELF
+//! `.preinit_array` / `.init_array` / `.fini_array` sections.
+
+use std::ffi::CStr;
 
 use anyhow::{Result, anyhow, bail};
 use inkwell::llvm_sys::LLVMTypeKind;
 use inkwell::llvm_sys::core::{
-    LLVMGetAggregateElement, LLVMGetArrayLength2, LLVMGetFirstUse, LLVMGetTypeKind, LLVMIsNull,
-    LLVMTypeOf,
+    LLVMGetAggregateElement, LLVMGetArrayLength2, LLVMGetFirstUse, LLVMGetNextUse, LLVMGetTypeKind,
+    LLVMGetUser, LLVMIsAConstantArray, LLVMIsAGlobalVariable, LLVMIsNull, LLVMTypeOf,
 };
+use inkwell::llvm_sys::prelude::LLVMValueRef;
 use inkwell::module::{Linkage, Module};
 use inkwell::values::{AsValueRef, BasicValueEnum, FunctionValue, GlobalValue};
 
@@ -17,22 +21,69 @@ use crate::{UnsoundFeature, UnsoundOptions};
 
 pub(super) const GLOBAL_CTORS: &str = "__llvm2cprover_global_ctors";
 
-/// Replace `llvm.global_ctors` with one function, `{prefix}{GLOBAL_CTORS}`, that calls the
-/// constructors in priority order, and return its name (`None` without constructors). The
-/// caller gives it CBMC's `constructor` return type, which makes `__CPROVER_initialize` call it
-/// before the entry, as for C's `__attribute__((constructor))`. CBMC would order several such
-/// functions by name, hence one; the prefix keeps variants renamed for linking apart.
+/// Replace `llvm.global_ctors` and the `.preinit_array` / `.init_array` entries with one
+/// function, `{prefix}{GLOBAL_CTORS}`, that calls them in the order an ELF linker lays them out,
+/// and return its name (`None` without constructors). The caller gives it CBMC's `constructor`
+/// return type, which makes `__CPROVER_initialize` call it before the entry, as for C's
+/// `__attribute__((constructor))`. CBMC would order several such functions by name, hence one;
+/// the prefix keeps variants renamed for linking apart.
+///
+/// The order is `.preinit_array`, then `.init_array.N` by `N`, then `.init_array`; clang emits
+/// default-priority (65535) `llvm.global_ctors` into `.init_array` and the others into
+/// `.init_array.N`. Entries within one section keep module order. Section globals stay in the
+/// module (`llvm.used` names them), but must have no other uses, so that the entries called are
+/// the ones the loader reads. Other init and fini sections fail closed.
 pub(super) fn lower_global_ctors(module: &Module<'_>, prefix: &str) -> Result<Option<String>> {
-    let Some(global) = module.get_global("llvm.global_ctors") else {
-        return Ok(None);
-    };
-    let mut ctors = structors(global)?;
-    unsafe { global.delete() };
+    let mut ctors = Vec::new();
+    for function in module.get_functions() {
+        if let Some(section) = function.get_section()
+            && section_kind(section).is_some()
+        {
+            return Err(unsupported(format!(
+                "unsupported LLVM feature: function in section {section:?}"
+            )));
+        }
+    }
+    // Collected first: the loop deletes `llvm.global_ctors`.
+    for global in module.get_globals().collect::<Vec<_>>() {
+        if global.get_name().to_bytes() == b"llvm.global_ctors" {
+            for (priority, ctor) in structors(global)? {
+                let priority = if priority == 65535 {
+                    u64::MAX
+                } else {
+                    priority
+                };
+                ctors.push(((1, priority), ctor));
+            }
+            unsafe { global.delete() };
+            continue;
+        }
+        let Some(section) = global.get_section() else {
+            continue;
+        };
+        let key = match section_kind(section) {
+            Some(Section::Init(key)) => key,
+            Some(Section::Unsupported) => {
+                return Err(unsupported(format!(
+                    "unsupported LLVM feature: section {section:?}"
+                )));
+            }
+            Some(Section::Fini) | None => continue,
+        };
+        ctors.extend(section_entries(global)?.into_iter().map(|ctor| (key, ctor)));
+    }
+    let name = format!("{prefix}{GLOBAL_CTORS}");
+    // The unprefixed name is reserved too: renaming leaves it as is.
+    if let Some(taken) = [name.as_str(), GLOBAL_CTORS]
+        .into_iter()
+        .find(|name| module.get_function(name).is_some())
+    {
+        bail!("`{taken}` collides with an input symbol");
+    }
     if ctors.is_empty() {
         return Ok(None);
     }
-    let name = format!("{prefix}{GLOBAL_CTORS}");
-    ctors.sort_by_key(|&(priority, _)| priority);
+    ctors.sort_by_key(|&(key, _)| key);
     let context = module.get_context();
     let function = module.add_function(
         &name,
@@ -52,22 +103,134 @@ pub(super) fn lower_global_ctors(module: &Module<'_>, prefix: &str) -> Result<Op
     Ok(Some(name))
 }
 
-/// Fail closed on `llvm.global_dtors` unless `--unsound=global-dtors` drops them; returns whether
-/// they were dropped. They run after the entry returns, so dropping them loses only the
-/// properties inside them.
-pub(super) fn check_global_dtors(module: &Module<'_>, unsound: &UnsoundOptions) -> Result<bool> {
-    let Some(global) = module.get_global("llvm.global_dtors") else {
-        return Ok(false);
-    };
-    let dropped = !structors(global)?.is_empty();
-    if dropped && !unsound.contains(UnsoundFeature::GlobalDtors) {
-        return Err(unsupported(
-            "unsupported LLVM feature: llvm.global_dtors (--unsound=global-dtors ignores them)"
-                .into(),
-        ));
+/// Fail closed on `llvm.global_dtors` and `.fini_array` entries unless `--unsound=global-dtors`
+/// drops them; returns the constructs dropped. They run after the entry returns, so dropping
+/// them loses only the properties inside them.
+pub(super) fn check_global_dtors(
+    module: &Module<'_>,
+    unsound: &UnsoundOptions,
+) -> Result<Vec<&'static str>> {
+    let mut dropped = Vec::new();
+    if let Some(global) = module.get_global("llvm.global_dtors") {
+        if !structors(global)?.is_empty() {
+            dropped.push("llvm.global_dtors");
+        }
+        unsafe { global.delete() };
     }
-    unsafe { global.delete() };
+    if module
+        .get_globals()
+        .any(|global| global.get_section().and_then(section_kind) == Some(Section::Fini))
+    {
+        dropped.push(".fini_array");
+    }
+    if let Some(construct) = dropped.first()
+        && !unsound.contains(UnsoundFeature::GlobalDtors)
+    {
+        return Err(unsupported(format!(
+            "unsupported LLVM feature: {construct} (--unsound=global-dtors ignores it)"
+        )));
+    }
     Ok(dropped)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Section {
+    /// Runs before the entry; the key orders it.
+    Init((u8, u64)),
+    /// Runs after the entry returns.
+    Fini,
+    /// Runs code we do not model: `.ctors`/`.dtors`, `.init`/`.fini`, Mach-O and COFF
+    /// initializer sections, and unsorted suffixes.
+    Unsupported,
+}
+
+/// Classify an init or fini section name; `None` for any other section.
+fn section_kind(section: &CStr) -> Option<Section> {
+    let section = section.to_str().ok()?;
+    let priority = |suffix: &str| match suffix {
+        "" => Some(u64::MAX),
+        _ => suffix
+            .strip_prefix('.')
+            .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse::<u32>().ok())
+            .map(u64::from),
+    };
+    let unsupported_prefix = [".ctors", ".dtors", ".preinit_array"];
+    if section == ".preinit_array" {
+        Some(Section::Init((0, 0)))
+    } else if let Some(suffix) = section.strip_prefix(".init_array") {
+        Some(priority(suffix).map_or(Section::Unsupported, |n| Section::Init((1, n))))
+    } else if let Some(suffix) = section.strip_prefix(".fini_array") {
+        Some(priority(suffix).map_or(Section::Unsupported, |_| Section::Fini))
+    } else if unsupported_prefix.iter().any(|p| section.starts_with(p))
+        || matches!(section, ".init" | ".fini")
+        || matches!(
+            section.split(',').nth(1),
+            Some("__mod_init_func" | "__mod_term_func")
+        )
+        || section.starts_with(".CRT$X")
+    {
+        Some(Section::Unsupported)
+    } else {
+        None
+    }
+}
+
+/// The functions of an init section global: one `ptr` or a `[N x ptr]`.
+fn section_entries(global: GlobalValue<'_>) -> Result<Vec<FunctionValue<'_>>> {
+    let name = global.get_name().to_string_lossy().into_owned();
+    let Some(init) = global.get_initializer().map(|init| init.as_value_ref()) else {
+        return Err(unsupported(format!(
+            "unsupported LLVM feature: init section global {name} without an initializer"
+        )));
+    };
+    let uses = |value| {
+        let mut next = unsafe { LLVMGetFirstUse(value) };
+        std::iter::from_fn(move || {
+            (!next.is_null()).then(|| unsafe {
+                let user = LLVMGetUser(next);
+                next = LLVMGetNextUse(next);
+                user
+            })
+        })
+    };
+    let is_used_list = |user: LLVMValueRef| {
+        !unsafe { LLVMIsAGlobalVariable(user) }.is_null()
+            && matches!(
+                unsafe { GlobalValue::new(user) }.get_name().to_bytes(),
+                b"llvm.used" | b"llvm.compiler.used"
+            )
+    };
+    let listed = uses(global.as_value_ref()).all(|array| {
+        !unsafe { LLVMIsAConstantArray(array) }.is_null() && uses(array).all(is_used_list)
+    });
+    if !listed {
+        return Err(unsupported(format!(
+            "unsupported use of init section global {name}"
+        )));
+    }
+    let entries = match unsafe { LLVMGetTypeKind(LLVMTypeOf(init)) } {
+        LLVMTypeKind::LLVMPointerTypeKind => vec![init],
+        LLVMTypeKind::LLVMArrayTypeKind => {
+            let len = unsafe { LLVMGetArrayLength2(LLVMTypeOf(init)) };
+            let len = u32::try_from(len).map_err(|_| anyhow!("malformed {name}"))?;
+            (0..len)
+                .map(|index| unsafe { LLVMGetAggregateElement(init, index) })
+                .collect()
+        }
+        _ => vec![std::ptr::null_mut()],
+    };
+    entries
+        .into_iter()
+        .map(|entry| {
+            let function = unsafe { FunctionValue::new(unwrap_global_alias(entry)) };
+            function.filter(|f| f.count_params() == 0).ok_or_else(|| {
+                unsupported(format!(
+                    "unsupported init section global {name}: expected functions without parameters"
+                ))
+            })
+        })
+        .collect()
 }
 
 /// The `(priority, function)` entries of an unused `[N x { i32, ptr, ptr }]` structor array.
@@ -126,4 +289,37 @@ fn structors(global: GlobalValue<'_>) -> Result<Vec<(u64, FunctionValue<'_>)>> {
 
 fn unsupported(message: String) -> anyhow::Error {
     Diagnostic::unsupported_feature(UnsupportedFeature::Instruction, message).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_init_sections() {
+        let kind = |name: &str| section_kind(&std::ffi::CString::new(name).unwrap());
+        assert_eq!(kind(".preinit_array"), Some(Section::Init((0, 0))));
+        assert_eq!(kind(".init_array.00101"), Some(Section::Init((1, 101))));
+        assert_eq!(kind(".init_array"), Some(Section::Init((1, u64::MAX))));
+        assert_eq!(kind(".fini_array"), Some(Section::Fini));
+        assert_eq!(kind(".fini_array.7"), Some(Section::Fini));
+        for name in [
+            ".init_array.foo",
+            ".init_array.",
+            ".init_array.99999999999",
+            ".fini_array.x",
+            ".preinit_array.1",
+            ".ctors",
+            ".dtors.65535",
+            ".init",
+            ".fini",
+            "__DATA,__mod_init_func,mod_init_funcs",
+            "__DATA,__mod_term_func",
+            ".CRT$XCU",
+        ] {
+            assert_eq!(kind(name), Some(Section::Unsupported), "{name}");
+        }
+        assert_eq!(kind(".data"), None);
+        assert_eq!(kind(".init.text"), None);
+    }
 }

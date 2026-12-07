@@ -163,10 +163,9 @@ emits the converted instruction lists, which other consumers require; CBMC
 then uses them as they are. `--esbmc` implies `--goto-convert` for
 [ESBMC](https://github.com/esbmc/esbmc) (8.x or later reads CBMC binaries). It
 rejects `--enforce-contract` (frame checking needs CBMC's DFCC pass),
-`llvm.global_ctors` (ESBMC ignores CBMC constructor functions), and
-definitions of C runtime functions it models by name, such as `memmove`
-(ESBMC would replace them). Pass
-`--function` explicitly to ESBMC:
+`llvm.global_ctors` and `.init_array` (ESBMC ignores CBMC constructor
+functions), and definitions of C runtime functions it models by name, such as
+`memmove` (ESBMC would replace them). Pass `--function` explicitly to ESBMC:
 
 ```sh
 llvm2cprover --esbmc example.bc -o example.goto
@@ -237,8 +236,11 @@ construct. In particular:
   mappings can route it to compiled model functions
 - module-level inline assembly fails closed, even with `--entry`: it may run
   code outside any call path (e.g. from `.init_array`)
-- `llvm.global_dtors` fail closed: they run after the entry returns
-  (`llvm.global_ctors` run before it, in priority order)
+- `llvm.global_dtors` and ELF `.fini_array` entries fail closed: they run
+  after the entry returns (`llvm.global_ctors`, `.preinit_array`, and
+  `.init_array` run before it, in ELF link order); `.init_array` globals used
+  by code, other suffixes, `.ctors`/`.dtors`, `.init`/`.fini`, and Mach-O and
+  COFF initializer sections also fail closed
 - unsupported LLVM intrinsics fail closed; a manifest `model` can stand in
 - an untracked `stackrestore` fails closed, as does a dynamic `alloca` in a
   loop that no `stacksave` before it in its block restores on every iteration
@@ -260,9 +262,9 @@ construct. In particular:
 Unsupported approximations are opt-in by feature: `--unsound=varargs` ignores
 `va_start`, `va_end`, and `va_copy`; `--unsound=module-asm` ignores
 module-level inline assembly; `--unsound=global-dtors` ignores
-`llvm.global_dtors`. Bare `--unsound` enables all available approximations and
-prints a warning; automation should use explicit selectors. Every approximation
-actually taken is included in `--report` output.
+`llvm.global_dtors` and `.fini_array`. Bare `--unsound` enables all available
+approximations and prints a warning; automation should use explicit selectors.
+Every approximation actually taken is included in `--report` output.
 
 ## Contracts
 

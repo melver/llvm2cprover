@@ -138,7 +138,8 @@ struct Cli {
     goto_convert: bool,
 
     /// Emit GOTO for ESBMC: implies --goto-convert; rejects contract enforcement (needs CBMC's
-    /// DFCC) and llvm.global_ctors (ESBMC ignores them).
+    /// DFCC), constructors such as llvm.global_ctors and .init_array (ESBMC ignores them), and
+    /// definitions of C runtime functions that ESBMC models.
     #[arg(long, conflicts_with_all = ["emit_llvm", "emit_asm_manifest", "enforce_contract"])]
     esbmc: bool,
 

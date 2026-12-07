@@ -64,7 +64,7 @@ pub enum UnsoundFeature {
     /// Ignore module-level inline assembly, which may define symbols or run code (e.g. from
     /// `.init_array`) outside any call path.
     ModuleAsm,
-    /// Ignore `llvm.global_dtors`, which run after the entry returns.
+    /// Ignore `llvm.global_dtors` and `.fini_array`, which run after the entry returns.
     GlobalDtors,
 }
 
@@ -181,7 +181,8 @@ pub struct Config {
     /// CBMC, notably ESBMC, require. CBMC uses them instead of converting on load.
     pub goto_convert: bool,
     /// Target ESBMC: implies `goto_convert`, and rejects `enforce_contract` (which needs CBMC's
-    /// DFCC pass) and `llvm.global_ctors` (which ESBMC ignores).
+    /// DFCC pass), constructors such as `llvm.global_ctors` and `.init_array` (which ESBMC
+    /// ignores), and definitions of C runtime functions that ESBMC models.
     pub esbmc: bool,
     /// LLVM pass pipeline (`opt -passes=` syntax, e.g. `sroa`) run on the parsed module before
     /// any other step.

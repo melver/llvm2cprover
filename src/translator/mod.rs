@@ -266,7 +266,8 @@ impl Translator {
         if global_ctors.is_some() && self.config.esbmc {
             return Err(Diagnostic::unsupported_feature(
                 UnsupportedFeature::Instruction,
-                "unsupported for ESBMC: llvm.global_ctors (ESBMC does not run CBMC constructors)",
+                "unsupported for ESBMC: llvm.global_ctors or .init_array (ESBMC does not run CBMC \
+                 constructors)",
             )
             .into());
         }
@@ -349,10 +350,10 @@ impl Translator {
                 &Location::none(),
             );
         }
-        if global_dtors {
+        for construct in global_dtors {
             report.approximation(
                 UnsoundFeature::GlobalDtors,
-                "llvm.global_dtors",
+                construct,
                 None,
                 &Location::none(),
             );
