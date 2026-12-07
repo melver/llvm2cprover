@@ -262,9 +262,6 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         self.current_block = Some(block);
         let mut body = Vec::new();
         for instruction in block.get_instructions() {
-            if instruction.get_opcode() == InstructionOpcode::Phi {
-                continue;
-            }
             let start = body.len();
             self.lower_instruction(instruction, &mut body)?;
             self.declare_poison(&mut body, start, self.instruction_location(instruction));
@@ -370,6 +367,28 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         body: &mut Vec<Stmt>,
     ) -> Result<()> {
         let loc = self.instruction_location(instruction);
+        // Fast-math flags make some results poison (`nnan`, `ninf`) or allow non-IEEE ones.
+        if instruction
+            .get_fast_math_flags()
+            .is_ok_and(|flags| !flags.is_empty())
+        {
+            if !self.unsound.contains(UnsoundFeature::FastMath) {
+                return Err(Diagnostic::unsupported_feature(
+                    UnsupportedFeature::Instruction,
+                    "unsupported LLVM feature: fast-math flags \
+                     (--unsound=fast-math verifies the IEEE result)",
+                )
+                .with_symbol(self.function_name.clone())
+                .with_location(loc)
+                .into());
+            }
+            self.report.approximation(
+                UnsoundFeature::FastMath,
+                "fast-math flags",
+                Some(&self.function_name),
+                &loc,
+            );
+        }
         match instruction.get_opcode() {
             InstructionOpcode::Phi => Ok(()),
             InstructionOpcode::Add

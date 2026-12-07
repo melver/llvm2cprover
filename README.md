@@ -257,6 +257,11 @@ construct. In particular:
   by code, other suffixes, `.ctors`/`.dtors`, `.init`/`.fini`, and Mach-O and
   COFF initializer sections also fail closed
 - unsupported LLVM intrinsics fail closed; a manifest `model` can stand in
+- `extern_weak` globals and functions fail closed unless `--entry` prunes
+  them: an unresolved one is null, but CBMC gives every symbol a non-null
+  address
+- fast-math flags fail closed: they make some results poison (`nnan`, `ninf`)
+  or allow results other than the IEEE one
 - memory types that lower to a different size than LLVM gives them fail
   closed: `<N x i1>` (one byte per lane instead of one bit) in memory, alone or
   in a struct, and odd-width integers such as `i24` as array elements, counted
@@ -283,7 +288,9 @@ construct. In particular:
 Unsupported approximations are opt-in by feature: `--unsound=varargs` ignores
 `va_start`, `va_end`, and `va_copy`; `--unsound=module-asm` ignores
 module-level inline assembly; `--unsound=global-dtors` ignores
-`llvm.global_dtors` and `.fini_array`. Bare `--unsound` enables all available
+`llvm.global_dtors` and `.fini_array`; `--unsound=extern-weak` assumes
+`extern_weak` symbols are linked; `--unsound=fast-math` ignores fast-math flags
+and verifies the IEEE result. Bare `--unsound` enables all available
 approximations and prints a warning; automation should use explicit selectors.
 Every approximation actually taken is included in `--report` output.
 

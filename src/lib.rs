@@ -66,11 +66,22 @@ pub enum UnsoundFeature {
     ModuleAsm,
     /// Ignore `llvm.global_dtors` and `.fini_array`, which run after the entry returns.
     GlobalDtors,
+    /// Assume `extern_weak` symbols are linked, although an unresolved one is null.
+    ExternWeak,
+    /// Ignore fast-math flags and verify the IEEE result, although they make some results
+    /// poison (`nnan`, `ninf`) or allow results other than the IEEE one.
+    FastMath,
 }
 
 impl UnsoundFeature {
     /// Every approximation class implemented by this version of llvm2cprover.
-    pub const ALL: &'static [UnsoundFeature] = &[Self::VarArgs, Self::ModuleAsm, Self::GlobalDtors];
+    pub const ALL: &'static [UnsoundFeature] = &[
+        Self::VarArgs,
+        Self::ModuleAsm,
+        Self::GlobalDtors,
+        Self::ExternWeak,
+        Self::FastMath,
+    ];
 
     /// Stable command-line and report name for this approximation class.
     pub fn as_str(self) -> &'static str {
@@ -78,6 +89,8 @@ impl UnsoundFeature {
             Self::VarArgs => "varargs",
             Self::ModuleAsm => "module-asm",
             Self::GlobalDtors => "global-dtors",
+            Self::ExternWeak => "extern-weak",
+            Self::FastMath => "fast-math",
         }
     }
 }

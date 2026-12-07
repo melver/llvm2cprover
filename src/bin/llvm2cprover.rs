@@ -49,6 +49,8 @@ enum CliUnsoundFeature {
     Varargs,
     ModuleAsm,
     GlobalDtors,
+    ExternWeak,
+    FastMath,
 }
 
 impl From<CliMachineModel> for MachineModel {
@@ -209,6 +211,8 @@ fn main() -> std::process::ExitCode {
             CliUnsoundFeature::Varargs => Some(UnsoundFeature::VarArgs),
             CliUnsoundFeature::ModuleAsm => Some(UnsoundFeature::ModuleAsm),
             CliUnsoundFeature::GlobalDtors => Some(UnsoundFeature::GlobalDtors),
+            CliUnsoundFeature::ExternWeak => Some(UnsoundFeature::ExternWeak),
+            CliUnsoundFeature::FastMath => Some(UnsoundFeature::FastMath),
         }))
     };
     let config = Config {

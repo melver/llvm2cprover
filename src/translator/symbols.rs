@@ -20,16 +20,16 @@ use inkwell::llvm_sys::core::{
     LLVMIsAGlobalVariable, LLVMIsAInlineAsm,
 };
 use inkwell::llvm_sys::prelude::LLVMValueRef;
-use inkwell::module::Module;
+use inkwell::module::{Linkage, Module};
 use inkwell::types::BasicTypeEnum;
 use inkwell::values::{
     AsValueRef, BasicValue, BasicValueEnum, CallSiteValue, FunctionValue, GlobalValue,
     InstructionOpcode, InstructionValue,
 };
 
-use crate::UnsoundOptions;
 use crate::contracts::{ContractMap, InlineAsmSite};
 use crate::util;
+use crate::{UnsoundFeature, UnsoundOptions};
 
 use super::analysis;
 use super::globals::GlobalLowerer;
@@ -79,7 +79,6 @@ impl SymbolBuilder {
     }
 
     /// Discover declarations while recording translation-report inputs.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_reporting<'ctx>(
         &mut self,
         module: &Module<'ctx>,
@@ -116,6 +115,7 @@ impl SymbolBuilder {
             {
                 continue;
             }
+            check_extern_weak(&name, global.get_linkage(), unsound, report)?;
             let slots = self
                 .lowerer
                 .target_data()
@@ -165,6 +165,7 @@ impl SymbolBuilder {
             {
                 continue;
             }
+            check_extern_weak(&name, function.get_linkage(), unsound, report)?;
             let defined = function.count_basic_blocks() != 0;
             if defined && super::is_reserved(&name) && name != super::structors::GLOBAL_CTORS {
                 bail!("definition of `{name}` enters a reserved runtime or intrinsic namespace");
@@ -931,6 +932,37 @@ impl<'ctx> ConeBuilder<'_, 'ctx> {
             }
         }
     }
+}
+
+/// Fail closed on an `extern_weak` symbol unless `--unsound=extern-weak` assumes it is linked:
+/// an unresolved one is null, but its CBMC object never is.
+fn check_extern_weak(
+    name: &str,
+    linkage: Linkage,
+    unsound: &UnsoundOptions,
+    report: &mut ReportCollector,
+) -> Result<()> {
+    if linkage != Linkage::ExternalWeak {
+        return Ok(());
+    }
+    if !unsound.contains(UnsoundFeature::ExternWeak) {
+        return Err(Diagnostic::unsupported_feature(
+            UnsupportedFeature::Instruction,
+            format!(
+                "unsupported LLVM feature: extern_weak `{name}` may resolve to null \
+                 (--unsound=extern-weak assumes it is linked)"
+            ),
+        )
+        .with_symbol(name.to_owned())
+        .into());
+    }
+    report.approximation(
+        UnsoundFeature::ExternWeak,
+        &format!("extern_weak `{name}`"),
+        None,
+        &Location::none(),
+    );
+    Ok(())
 }
 
 fn anonymous_parameter(typ: Type) -> Parameter {
