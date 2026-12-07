@@ -144,8 +144,9 @@ struct FunctionLowerer<'a, 'ctx, 'c> {
     poison: RefCell<Vec<(String, Type)>>,
     /// Number of `poison` locals created in this function, for unique names.
     poison_count: Cell<usize>,
-    /// The VLA object of each dynamic `alloca` lowered so far, for `stackrestore` to kill.
-    vla_slots: HashMap<usize, Expr>,
+    /// The object of each `alloca` lowered so far, for `stackrestore` to kill and
+    /// `lifetime.start` to havoc.
+    alloca_slots: HashMap<usize, Expr>,
     /// Loop headers from [`analysis::lowering_order`], for [`analysis::may_wrap`].
     loop_headers: HashSet<LLVMBasicBlockRef>,
 }
@@ -187,7 +188,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             next_tmp: 0,
             poison: RefCell::new(Vec::new()),
             poison_count: Cell::new(0),
-            vla_slots: HashMap::new(),
+            alloca_slots: HashMap::new(),
             loop_headers: HashSet::new(),
         }
     }
@@ -1198,6 +1199,8 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                         allocated = allocated.array_of(count as usize);
                     }
                     let slot = self.declare_hidden_local("alloca", allocated, loc);
+                    self.alloca_slots
+                        .insert(instruction.as_value_ref() as usize, slot.clone());
                     if count != 1 {
                         slot.array_to_ptr()
                     } else {
@@ -1218,7 +1221,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                     let vla_type = allocated.variable_array_of(size_name);
                     let (slot, _) = self.hidden_local_symbol("alloca", vla_type, loc);
                     body.push(Stmt::decl(slot.clone(), None, loc));
-                    self.vla_slots
+                    self.alloca_slots
                         .insert(instruction.as_value_ref() as usize, slot.clone());
                     slot.array_to_ptr()
                 }
@@ -3167,7 +3170,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                         && analysis::runs_between(i, instruction, save)
                 });
             for alloca in allocas.collect::<Vec<_>>() {
-                let Some(slot) = self.vla_slots.get(&(alloca.as_value_ref() as usize)) else {
+                let Some(slot) = self.alloca_slots.get(&(alloca.as_value_ref() as usize)) else {
                     return Err(self
                         .unsupported_intrinsic(callee_name, "lowered before an alloca it frees")
                         .with_location(loc)
@@ -3178,11 +3181,35 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             return Ok(true);
         }
 
-        if callee_name.starts_with("llvm.lifetime.start")
-            || callee_name.starts_with("llvm.lifetime.end")
-        {
-            // Lifetime markers only guide optimization. Dropping them keeps the memory state
-            // unchanged, which is the intended behavior for these metadata-only intrinsics.
+        if callee_name.starts_with("llvm.lifetime.start") {
+            // The object starts out poison, so havoc it: stack coloring may have reused the slot
+            // since an earlier `lifetime.end`. The pointer is the last argument.
+            let ptr = unsafe { LLVMGetNumArgOperands(instruction.as_value_ref()) }
+                .checked_sub(1)
+                .and_then(|index| instruction.get_operand(index))
+                .and_then(|op| op.value());
+            if ptr.is_some_and(|ptr| unsafe { LLVMIsUndef(ptr.as_value_ref()) } != 0) {
+                return Ok(true);
+            }
+            let Some(slot) = ptr
+                .and_then(|ptr| ptr.as_instruction_value())
+                .filter(|&alloca| {
+                    alloca.get_opcode() == InstructionOpcode::Alloca
+                        && !analysis::is_dynamic_alloca(alloca)
+                })
+                .and_then(|alloca| self.alloca_slots.get(&(alloca.as_value_ref() as usize)))
+            else {
+                return Err(self
+                    .unsupported_intrinsic(callee_name, "operand is not a lowered static alloca")
+                    .with_location(loc)
+                    .into());
+            };
+            let value = util::nondet_expr(slot.typ().clone(), self.symbols);
+            body.push(Stmt::assign(slot.clone(), value, loc));
+            return Ok(true);
+        }
+        if callee_name.starts_with("llvm.lifetime.end") {
+            // Accesses after the end stay undetected: the object lives until function return.
             return Ok(true);
         }
 

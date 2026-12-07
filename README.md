@@ -231,7 +231,8 @@ Known divergences from CBMC on C sources:
   `-fsanitize=signed-integer-overflow,shift,float-cast-overflow
   -fsanitize-trap=all` to check them.
 - Fixed-size block-scoped locals stay live until function return: Clang
-  allocates them in the entry block, and llvm2cprover drops lifetime markers.
+  allocates them in the entry block, and llvm2cprover drops `llvm.lifetime.end`.
+  `llvm.lifetime.start` makes the local's contents nondeterministic again.
 - Integer widths, layout, and byte order come from the data layout; CBMC's
   `--16`, `--32`, and `--big-endian` do not apply. Compile for the target
   instead.

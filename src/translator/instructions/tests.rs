@@ -307,16 +307,18 @@ fn preserves_cprover_assert_messages() {
 }
 
 #[test]
-fn lowers_lifetime_intrinsics_as_nops() {
+fn lowers_lifetime_start_as_havoc() {
     let symbols = build_symbols_from_ir(
         br#"
-        declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)
-        declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)
+        declare void @llvm.lifetime.start.p0(ptr nocapture)
+        declare void @llvm.lifetime.end.p0(ptr nocapture)
 
-        define void @f(ptr %p) {
+        define void @f() {
         entry:
-          call void @llvm.lifetime.start.p0(i64 4, ptr %p)
-          call void @llvm.lifetime.end.p0(i64 4, ptr %p)
+          %p = alloca i32
+          call void @llvm.lifetime.start.p0(ptr %p)
+          call void @llvm.lifetime.start.p0(ptr poison)
+          call void @llvm.lifetime.end.p0(ptr %p)
           ret void
         }
     "#,
@@ -324,6 +326,7 @@ fn lowers_lifetime_intrinsics_as_nops() {
 
     let debug = stmt_debug(&symbols, "f");
     assert!(!debug.contains("lifetime"));
+    assert_eq!(debug.matches("Nondet").count(), 1);
     assert!(debug.contains("Return"));
 }
 

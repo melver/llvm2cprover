@@ -1,5 +1,5 @@
 // ---
-// description = "Lifetime markers are dropped as semantic no-ops"
+// description = "a local keeps its value within its scope"
 // expected = "VERIFICATION SUCCESSFUL"
 // entry = "main"
 // ---
