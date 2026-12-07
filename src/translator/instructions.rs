@@ -34,11 +34,12 @@ use inkwell::basic_block::BasicBlock;
 use inkwell::llvm_sys::LLVMTypeKind;
 use inkwell::llvm_sys::core::{
     LLVMCountBasicBlocks, LLVMGetCalledFunctionType, LLVMGetCalledValue, LLVMGetClause,
-    LLVMGetGlobalParent, LLVMGetMaskValue, LLVMGetNSW, LLVMGetNUW, LLVMGetNamedFunction,
-    LLVMGetNormalDest, LLVMGetNumArgOperands, LLVMGetNumClauses, LLVMGetNumOperandBundles,
-    LLVMGetNumSuccessors, LLVMGetOperand, LLVMGetSuccessor, LLVMGetSwitchCaseValue,
-    LLVMGetTypeKind, LLVMGetUnwindDest, LLVMIsAConstantDataSequential, LLVMIsAConstantExpr,
-    LLVMIsAGlobalVariable, LLVMIsAInlineAsm, LLVMIsCleanup, LLVMIsUndef, LLVMTypeOf,
+    LLVMGetExact, LLVMGetGlobalParent, LLVMGetICmpSameSign, LLVMGetIsDisjoint, LLVMGetMaskValue,
+    LLVMGetNNeg, LLVMGetNSW, LLVMGetNUW, LLVMGetNamedFunction, LLVMGetNormalDest,
+    LLVMGetNumArgOperands, LLVMGetNumClauses, LLVMGetNumOperandBundles, LLVMGetNumSuccessors,
+    LLVMGetOperand, LLVMGetSuccessor, LLVMGetSwitchCaseValue, LLVMGetTypeKind, LLVMGetUnwindDest,
+    LLVMIsAConstantDataSequential, LLVMIsAConstantExpr, LLVMIsAGlobalVariable, LLVMIsAInlineAsm,
+    LLVMIsCleanup, LLVMIsUndef, LLVMTypeOf,
 };
 use inkwell::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMValueRef};
 use inkwell::types::{AnyType, AnyTypeEnum, BasicTypeEnum, FunctionType};
@@ -475,6 +476,15 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             (false, false)
         };
         let (nsw, nuw) = (nsw && may_nsw, nuw && may_nuw);
+        let exact = matches!(
+            opcode,
+            InstructionOpcode::UDiv
+                | InstructionOpcode::SDiv
+                | InstructionOpcode::LShr
+                | InstructionOpcode::AShr
+        ) && unsafe { LLVMGetExact(instruction.as_value_ref()) != 0 };
+        let disjoint = opcode == InstructionOpcode::Or
+            && unsafe { LLVMGetIsDisjoint(instruction.as_value_ref()) != 0 };
         let value = match opcode {
             InstructionOpcode::Add
             | InstructionOpcode::Sub
@@ -482,11 +492,12 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             | InstructionOpcode::UDiv
             | InstructionOpcode::URem
             | InstructionOpcode::SDiv
-            | InstructionOpcode::SRem => {
+            | InstructionOpcode::SRem
+            | InstructionOpcode::Or => {
                 let (lhs, rhs) = (lhs.cast_to(target.clone()), rhs.cast_to(target.clone()));
                 let signed = matches!(opcode, InstructionOpcode::SDiv | InstructionOpcode::SRem);
-                let arith = |lhs: Expr, rhs: Expr| -> Result<Expr> {
-                    if !signed {
+                let arith = |opcode, lhs: Expr, rhs: Expr| -> Result<Expr> {
+                    if !matches!(opcode, InstructionOpcode::SDiv | InstructionOpcode::SRem) {
                         let value = Self::int_arith(opcode, lhs.clone(), rhs.clone());
                         return self.poison_on_wrap(opcode, nsw, nuw, lhs, rhs, value);
                     }
@@ -499,10 +510,23 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                     }
                     .cast_to(typ))
                 };
+                // An `exact` division with a remainder and a `disjoint` `or` of operands sharing
+                // a set bit are `poison`.
+                let arith = |lhs: Expr, rhs: Expr| -> Result<Expr> {
+                    let value = arith(opcode, lhs.clone(), rhs.clone())?;
+                    let lost = match opcode {
+                        InstructionOpcode::UDiv if exact => InstructionOpcode::URem,
+                        InstructionOpcode::SDiv if exact => InstructionOpcode::SRem,
+                        InstructionOpcode::Or if disjoint => InstructionOpcode::And,
+                        _ => return Ok(value),
+                    };
+                    let lost = arith(lost, lhs, rhs)?;
+                    Ok(self.poison_if(Some(lost), value))
+                };
                 // GOTO cannot cast a vector as a whole to a 1-bit (`<N x i1>`) or signed lane
                 // type, and overflow predicates are scalar, so go lane by lane.
                 if let Some(lane) = target.base_type().filter(|_| target.is_vector())
-                    && (signed || nsw || nuw || lane.is_c_bool())
+                    && (signed || nsw || nuw || exact || disjoint || lane.is_c_bool())
                 {
                     self.map_lanes(&target, |i| {
                         arith(
@@ -524,14 +548,23 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             InstructionOpcode::And => lhs
                 .cast_to(target.clone())
                 .bitand(rhs.cast_to(target.clone())),
-            InstructionOpcode::Or => lhs
-                .cast_to(target.clone())
-                .bitor(rhs.cast_to(target.clone())),
             InstructionOpcode::Xor => lhs
                 .cast_to(target.clone())
                 .bitxor(rhs.cast_to(target.clone())),
             InstructionOpcode::Shl | InstructionOpcode::LShr | InstructionOpcode::AShr => {
-                self.lower_shift_value(opcode, nsw, nuw, lhs, rhs, target)?
+                let shift = |lhs, rhs, target| {
+                    self.lower_scalar_shift_value(opcode, nsw, nuw, exact, lhs, rhs, target)
+                };
+                match target.base_type() {
+                    Some(lane) if target.is_vector() => self.map_lanes(&target, |i| {
+                        shift(
+                            self.aggregate_component(lhs.clone(), i)?,
+                            self.aggregate_component(rhs.clone(), i)?,
+                            lane.clone(),
+                        )
+                    })?,
+                    _ => shift(lhs, rhs, target)?,
+                }
             }
             _ => unreachable!("binary opcode dispatched incorrectly"),
         };
@@ -578,13 +611,11 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 None => wrap,
             });
         }
-        Ok(match wraps {
-            Some(wraps) => wraps.ternary(self.poison(value.typ().clone()), value),
-            None => value,
-        })
+        Ok(self.poison_if(wraps, value))
     }
 
-    /// Integer `add`/`sub`/`mul`/`udiv`/`urem` on two scalars (or non-`i1` vectors) of one type.
+    /// Integer `add`/`sub`/`mul`/`udiv`/`urem`/`and`/`or` on two scalars (or non-`i1` vectors) of
+    /// one type.
     ///
     /// `i1` lowers to `c_bool`, on which CBMC silently ignores arithmetic operators. Compute it in
     /// a 1-bit unsigned type instead so results wrap mod 2 and division by zero stays checked.
@@ -602,76 +633,67 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             InstructionOpcode::Mul => lhs.mul(rhs),
             InstructionOpcode::UDiv => lhs.div(rhs),
             InstructionOpcode::URem => lhs.rem(rhs),
+            InstructionOpcode::And => lhs.bitand(rhs),
+            InstructionOpcode::Or => lhs.bitor(rhs),
             _ => unreachable!("not an integer arithmetic opcode"),
         }
         .cast_to(typ)
     }
 
-    /// Lower an integer or vector shift (`shl`, `lshr`, `ashr`).
+    /// Lower an integer shift (`shl`, `lshr`, `ashr`) of one scalar or vector lane.
     ///
     /// In LLVM IR, a shift count `>=` the operand bit width produces `poison`, not immediate UB,
     /// so optimizer passes routinely hoist shifts out of their `< width` guards and select over
     /// the result. Guard the shift with `(rhs < width) ? (lhs op clamped_rhs) : nondet` (clamping
     /// `clamped_rhs` inside the taken arm so CBMC's eager `--undefined-shift-check` does not
-    /// fault on the untaken expression) to match how literal `poison` is lowered.
-    fn lower_shift_value(
-        &self,
-        opcode: InstructionOpcode,
-        nsw: bool,
-        nuw: bool,
-        lhs: Expr,
-        rhs: Expr,
-        target: Type,
-    ) -> Result<Expr> {
-        match target.base_type() {
-            Some(lane) if target.is_vector() => self.map_lanes(&target, |i| {
-                let lhs_lane = self.aggregate_component(lhs.clone(), i)?;
-                let rhs_lane = self.aggregate_component(rhs.clone(), i)?;
-                self.lower_scalar_shift_value(opcode, nsw, nuw, lhs_lane, rhs_lane, lane.clone())
-            }),
-            _ => self.lower_scalar_shift_value(opcode, nsw, nuw, lhs, rhs, target),
-        }
-    }
-
+    /// fault on the untaken expression) to match how literal `poison` is lowered. An `exact`
+    /// shift that shifts out set bits joins that guard.
     fn lower_scalar_shift_value(
         &self,
         opcode: InstructionOpcode,
         nsw: bool,
         nuw: bool,
+        exact: bool,
         lhs: Expr,
         rhs: Expr,
         target: Type,
     ) -> Result<Expr> {
         let width = self.integer_width(&target)?;
-        let lhs = lhs.cast_to(target.clone());
+        // CBMC cannot shift `c_bool` (`i1`); shift a 1-bit unsigned value instead.
+        let int = self.int_type(&target, false)?;
+        let lhs = lhs.cast_to(int.clone());
         // A constant count needs no guard: the shift is either always defined or always poison.
         // (A negative constant is a count of a signed type; leave it to the guard.)
         let constant = rhs
             .int_constant_value()
             .filter(|count| *count >= BigInt::from(0u8))
             .map(|count| count < BigInt::from(width));
-        let rhs = rhs.cast_to(target.clone());
+        let rhs = rhs.cast_to(int.clone());
         let in_range = match constant {
             Some(false) => return Ok(self.poison(target)),
             Some(true) => None,
-            None => Some(rhs.clone().lt(Expr::int_constant(width, target.clone()))),
+            None => Some(rhs.clone().lt(Expr::int_constant(width, int.clone()))),
         };
         let clamped_rhs = match &in_range {
-            Some(in_range) => in_range.clone().ternary(rhs, target.zero()),
+            Some(in_range) => in_range.clone().ternary(rhs, int.zero()),
             None => rhs,
         };
         let shifted = match opcode {
             InstructionOpcode::Shl => {
                 let shifted = lhs.clone().shl(clamped_rhs.clone());
-                self.poison_on_wrap(opcode, nsw, nuw, lhs, clamped_rhs, shifted)?
+                self.poison_on_wrap(opcode, nsw, nuw, lhs.clone(), clamped_rhs.clone(), shifted)?
             }
-            InstructionOpcode::LShr => lhs.lshr(clamped_rhs),
+            InstructionOpcode::LShr => lhs.clone().lshr(clamped_rhs.clone()),
             InstructionOpcode::AShr => self
-                .signed_view(lhs)?
-                .ashr(clamped_rhs)
-                .cast_to(target.clone()),
+                .signed_view(lhs.clone())?
+                .ashr(clamped_rhs.clone())
+                .cast_to(int),
             _ => unreachable!("shift opcode dispatched incorrectly"),
         };
+        // The shifted-out bits are all zero iff shifting back recovers `lhs`.
+        let kept = exact.then(|| shifted.clone().shl(clamped_rhs).eq(lhs));
+        let in_range = in_range.into_iter().chain(kept).reduce(Expr::and);
+        let shifted = shifted.cast_to(target.clone());
         Ok(match in_range {
             Some(in_range) => in_range.ternary(shifted, self.poison(target)),
             None => shifted,
@@ -854,6 +876,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             )
             .with_symbol(self.function_name.clone())
         })?;
+        let samesign = unsafe { LLVMGetICmpSameSign(instruction.as_value_ref()) != 0 };
         let lhs = self.lower_operand(instruction, 0)?;
         let rhs = self.lower_operand(instruction, 1)?;
         // CBMC symex narrows a pointer's value set (and propagates constants) only from a GOTO
@@ -862,7 +885,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         if analysis::sole_user_is_next(instruction)
             .is_some_and(|user| user.get_opcode() == InstructionOpcode::CondBr)
         {
-            let value = self.lower_scalar_icmp_value(pred, lhs, rhs)?;
+            let value = self.lower_scalar_icmp_value(pred, samesign, lhs, rhs)?;
             self.values.insert(
                 instruction.as_value_ref() as usize,
                 value.with_location(loc),
@@ -871,9 +894,9 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         }
         let result = self.declare_instruction_result(instruction)?;
         let value = if instruction.get_type().is_vector_type() {
-            self.lower_vector_icmp_value(pred, lhs, rhs, result.typ().clone())?
+            self.lower_vector_icmp_value(pred, samesign, lhs, rhs, result.typ().clone())?
         } else {
-            self.lower_scalar_icmp_value(pred, lhs, rhs)?
+            self.lower_scalar_icmp_value(pred, samesign, lhs, rhs)?
         };
         body.push(Stmt::assign(
             result.clone(),
@@ -883,7 +906,23 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         Ok(())
     }
 
-    fn lower_scalar_icmp_value(&self, pred: IntPredicate, lhs: Expr, rhs: Expr) -> Result<Expr> {
+    /// With `samesign`, the comparison is `poison` when exactly one operand is negative.
+    fn lower_scalar_icmp_value(
+        &self,
+        pred: IntPredicate,
+        samesign: bool,
+        lhs: Expr,
+        rhs: Expr,
+    ) -> Result<Expr> {
+        // Pointers have no sign to compare, so `samesign` on them fails closed here.
+        let mixed_signs = if samesign {
+            let signs = self
+                .signed_view(lhs.clone())?
+                .bitxor(self.signed_view(rhs.clone())?);
+            Some(signs.is_negative())
+        } else {
+            None
+        };
         let (lhs, rhs) = if lhs.typ().is_pointer() && rhs.typ().is_pointer() {
             match pred {
                 // Keep equality in pointer sort so symex value-set tracking, null checks, and
@@ -919,11 +958,13 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                         .and(in_bounds(&rhs));
                     let as_off = self.lower_scalar_icmp_value(
                         pred,
+                        false,
                         lhs.clone().pointer_offset(),
                         rhs.clone().pointer_offset(),
                     )?;
                     let as_int = self.lower_scalar_icmp_value(
                         pred,
+                        false,
                         lhs.cast_to(Type::size_t()),
                         rhs.cast_to(Type::size_t()),
                     )?;
@@ -946,12 +987,13 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             IntPredicate::SLT => self.signed_view(lhs)?.lt(self.signed_view(rhs)?),
             IntPredicate::SLE => self.signed_view(lhs)?.le(self.signed_view(rhs)?),
         };
-        Ok(value)
+        Ok(self.poison_if(mixed_signs, value))
     }
 
     fn lower_vector_icmp_value(
         &self,
         pred: IntPredicate,
+        samesign: bool,
         lhs: Expr,
         rhs: Expr,
         result_type: Type,
@@ -978,7 +1020,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             let lhs_lane = self.aggregate_component(lhs.clone(), i)?;
             let rhs_lane = self.aggregate_component(rhs.clone(), i)?;
             Ok(self
-                .lower_scalar_icmp_value(pred, lhs_lane, rhs_lane)?
+                .lower_scalar_icmp_value(pred, samesign, lhs_lane, rhs_lane)?
                 .cast_to(result_lane_type.clone()))
         })
     }
@@ -1363,6 +1405,33 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         let result = self.declare_instruction_result(instruction)?;
         let opcode = instruction.get_opcode();
         let target = result.typ().clone();
+        let raw = instruction.as_value_ref();
+        let (nneg, nuw, nsw) = match opcode {
+            InstructionOpcode::ZExt | InstructionOpcode::UIToFP => unsafe {
+                (LLVMGetNNeg(raw) != 0, false, false)
+            },
+            InstructionOpcode::Trunc => unsafe {
+                (false, LLVMGetNUW(raw) != 0, LLVMGetNSW(raw) != 0)
+            },
+            _ => (false, false, false),
+        };
+        // `nneg` on a negative source, and `trunc nuw`/`nsw` that change the zero/sign-extended
+        // value, make the result `poison`.
+        let scalar_cast = |value: Expr, target: &Type| -> Result<Expr> {
+            let cast = self.scalar_cast(opcode, value.clone(), target)?;
+            let back = |extend| self.scalar_cast(extend, cast.clone(), value.typ());
+            let mut changed = Vec::new();
+            if nneg {
+                changed.push(self.signed_view(value.clone())?.is_negative());
+            }
+            if nuw {
+                changed.push(back(InstructionOpcode::ZExt)?.neq(value.clone()));
+            }
+            if nsw {
+                changed.push(back(InstructionOpcode::SExt)?.neq(value.clone()));
+            }
+            Ok(self.poison_if(changed.into_iter().reduce(Expr::or), cast))
+        };
         let cast = match (opcode, target.base_type()) {
             (InstructionOpcode::BitCast, _) => {
                 self.lower_bitcast_value(instruction, value, target)?
@@ -1370,9 +1439,9 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             // Vector casts convert lane by lane; GOTO cannot cast between vector element types.
             (_, Some(lane)) if instruction.get_type().is_vector_type() => self
                 .map_lanes(&target, |i| {
-                    self.scalar_cast(opcode, self.aggregate_component(value.clone(), i)?, lane)
+                    scalar_cast(self.aggregate_component(value.clone(), i)?, lane)
                 })?,
-            _ => self.scalar_cast(opcode, value, &target)?,
+            _ => scalar_cast(value, &target)?,
         };
         body.push(Stmt::assign(result, cast, loc));
         Ok(())
@@ -5110,8 +5179,21 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         let index = self.poison_count.replace(self.poison_count.get() + 1);
         // Sanitized LLVM names never contain `::`, so this cannot collide with them.
         let name = format!("{}::$poison::poison{index}", self.function_name);
+        if typ.is_c_bool() {
+            // An uninitialized `c_bool` holds any byte; an `i1` is only ever 0 or 1.
+            self.poison.borrow_mut().push((name.clone(), Type::bool()));
+            return Expr::symbol_expression(name, Type::bool()).cast_to(typ);
+        }
         self.poison.borrow_mut().push((name.clone(), typ.clone()));
         Expr::symbol_expression(name, typ)
+    }
+
+    /// `value`, or `poison` where `cond` holds.
+    fn poison_if(&self, cond: Option<Expr>, value: Expr) -> Expr {
+        match cond {
+            Some(cond) => cond.ternary(self.poison(value.typ().clone()), value),
+            None => value,
+        }
     }
 
     /// Declare the locals [`Self::poison`] handed out at `body[start]`, where the lowering of the

@@ -202,7 +202,9 @@ Undefined behavior follows LLVM's split:
 - `poison` and `undef` are fresh nondet values, and `freeze` is the identity.
   LLVM permits every explored execution, but undefined behavior triggered only
   by `poison` (such as branching on it) goes unreported. `undef` and
-  `poison` global initializers lower to zero, matching LLVM codegen.
+  `poison` global initializers lower to zero, matching LLVM codegen. A
+  violated `nsw`, `nuw`, `exact`, `disjoint`, `nneg`, or `samesign` flag
+  makes the result `poison`. `icmp samesign` on pointers fails closed.
 
 Atomic accesses ignore their memory ordering, and `fence` lowers to a no-op.
 That is exact under CBMC's default sequentially consistent memory model and
