@@ -349,9 +349,9 @@ impl ContractMap {
             }
         }
         for model in manifest.inline_asm {
-            // Empty ordinary calls lower as no-op barriers, but an empty `callbr` can still
-            // select an indirect successor and therefore needs an exact model for its effects.
-            // Keep the empty string available as a valid exact-match key for that case.
+            // Unmodeled empty ordinary calls may lower as no-op barriers, but an empty `callbr`
+            // can still select an indirect successor and therefore needs an exact model for its
+            // effects. Keep the empty string available as a valid exact-match key for that case.
             if model.model.trim().is_empty() {
                 bail!(
                     "{}: inline asm model must define a nonempty `model`",

@@ -15,7 +15,7 @@ use inkwell::llvm_sys::core::{
     LLVMGetCalledValue, LLVMGetInlineAsmAsmString, LLVMGetInlineAsmCanUnwind,
     LLVMGetInlineAsmConstraintString, LLVMGetInlineAsmDialect, LLVMGetInlineAsmHasSideEffects,
     LLVMGetInlineAsmNeedsAlignedStack, LLVMGetModuleInlineAsm, LLVMGetNumArgOperands,
-    LLVMIsAInlineAsm,
+    LLVMGetOperand, LLVMIsAInlineAsm, LLVMTypeOf,
 };
 use inkwell::llvm_sys::prelude::LLVMValueRef;
 use inkwell::module::Module;
@@ -128,12 +128,7 @@ pub(crate) fn generate(module: &Module<'_>, contracts: &ContractMap) -> Result<A
                 }
                 let metadata = decode_inline_asm(raw_asm)?;
                 let argument_count = unsafe { LLVMGetNumArgOperands(raw_instruction) };
-                if is_elided_barrier(
-                    opcode,
-                    &metadata,
-                    instruction.get_type().is_void_type(),
-                    argument_count,
-                ) {
+                if is_elided_barrier(instruction, &metadata) {
                     continue;
                 }
                 if metadata.can_unwind {
@@ -278,22 +273,37 @@ pub(crate) fn decode_inline_asm(asm: LLVMValueRef) -> Result<InlineAsmMetadata> 
     })
 }
 
-/// Whether lowering elides this site as a no-op barrier instead of requiring a model.
+/// Whether lowering elides this unmodeled site as a no-op barrier instead of failing closed.
 ///
 /// Manifest generation and `try_lower_inline_asm_call` must agree: a site the generator omits
 /// but lowering still demands a model for would leave a gap the skeleton never mentions.
+///
+/// A non-void site is elided as `result = arg0` only when its single direct output is tied to
+/// its only input (`"=r,0"`, which is also how `"+r"` lowers): an empty template leaves that
+/// register unchanged, whereas an untied output holds whatever the register happened to contain.
 pub(crate) fn is_elided_barrier(
-    opcode: InstructionOpcode,
+    instruction: InstructionValue<'_>,
     metadata: &InlineAsmMetadata,
-    returns_void: bool,
-    argument_count: u32,
 ) -> bool {
     // A callbr can select an indirect successor even with an empty template, so it always
     // needs a model for its control-flow effect.
-    opcode != InstructionOpcode::CallBr
-        && !metadata.can_unwind
-        && inline_asm_is_empty(&metadata.asm)
-        && (returns_void || argument_count == 1)
+    if instruction.get_opcode() == InstructionOpcode::CallBr
+        || metadata.can_unwind
+        || !inline_asm_is_empty(&metadata.asm)
+    {
+        return false;
+    }
+    if instruction.get_type().is_void_type() {
+        return true;
+    }
+    let constraints = (metadata.constraints.split(','))
+        .filter(|constraint| !constraint.starts_with('~'))
+        .collect::<Vec<_>>();
+    let raw = instruction.as_value_ref();
+    matches!(constraints[..], [out, "0"] if out.len() > 1 && out.starts_with('=') && !out.starts_with("=*"))
+        && unsafe {
+            LLVMGetNumArgOperands(raw) == 1 && LLVMTypeOf(raw) == LLVMTypeOf(LLVMGetOperand(raw, 0))
+        }
 }
 
 /// Empty and comment-only templates have no machine-level state effect.

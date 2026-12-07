@@ -1,0 +1,8 @@
+[[inline_asm]]
+asm = "# barrier"
+constraints = "=r,0"
+dialect = "att"
+side_effects = true
+align_stack = false
+function = "main"
+model = "model_increment"

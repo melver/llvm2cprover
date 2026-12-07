@@ -481,8 +481,11 @@ comment because the current exact-match format cannot distinguish those sites.
 
 For `callbr`/asm-goto, the model executes once for the assembly effects, then
 verification considers the fallthrough and every indirect successor with normal
-LLVM PHI-edge semantics. Empty and comment-only compiler barriers in ordinary
-calls remain no-ops. A `callbr` always requires a model because it may transfer
+LLVM PHI-edge semantics. A matching model takes precedence over barrier
+elision. Without one, empty and comment-only compiler barriers in ordinary calls
+remain no-ops only when they return void or have a single output tied to their
+only input (`"=r,0"`, as `"+r"` lowers); other result-producing barriers need a
+model. A `callbr` always requires a model because it may transfer
 control to an indirect destination.
 
 ## Automation

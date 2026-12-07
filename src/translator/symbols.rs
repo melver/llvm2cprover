@@ -831,12 +831,6 @@ impl<'ctx> ConeBuilder<'_, 'ctx> {
                     if unsafe { !LLVMIsAInlineAsm(raw_callee).is_null() } {
                         if self.contracts.has_inline_asm_models()
                             && let Ok(metadata) = super::asm_manifest::decode_inline_asm(raw_callee)
-                            && !super::asm_manifest::is_elided_barrier(
-                                opcode,
-                                &metadata,
-                                instruction.get_type().is_void_type(),
-                                arg_count,
-                            )
                         {
                             let site = InlineAsmSite {
                                 asm: &metadata.asm,

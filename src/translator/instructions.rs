@@ -2013,7 +2013,9 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         // Require an exact compiled model for its state effects before conservatively allowing
         // every destination declared by the LLVM instruction.
         let metadata = super::asm_manifest::decode_inline_asm(raw_callee)?;
-        self.lower_inline_asm_model(instruction, &metadata, body, loc)?;
+        if !self.try_lower_inline_asm_model(instruction, &metadata, body, loc)? {
+            return Err(self.unsupported_inline_asm(instruction, loc));
+        }
         let branches = successors
             .into_iter()
             .map(|successor| self.branch_to(predecessor, successor))
@@ -2096,33 +2098,32 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         }
 
         let metadata = super::asm_manifest::decode_inline_asm(raw_callee)?;
-        if super::asm_manifest::inline_asm_is_empty(&metadata.asm) && !metadata.can_unwind {
+        let loc = self.instruction_location(instruction);
+        // An explicit model wins even over an empty template, so users can model barriers.
+        if self.try_lower_inline_asm_model(instruction, &metadata, body, loc)? {
+            return Ok(true);
+        }
+        if super::asm_manifest::is_elided_barrier(instruction, &metadata) {
             // Empty inline asm, including comment-only compiler barriers, is not a stateful
             // machine instruction. Lowering it away keeps verifier state unchanged without
             // pretending to understand real target assembly.
-            if instruction.get_type().is_void_type() {
-                return Ok(true);
-            }
-            if unsafe { LLVMGetNumArgOperands(instruction.as_value_ref()) } == 1 {
+            if !instruction.get_type().is_void_type() {
                 let value = self.lower_operand(instruction, 0)?;
                 self.assign_result(instruction, body, value)?;
-                return Ok(true);
             }
+            return Ok(true);
         }
-
-        let loc = self.instruction_location(instruction);
-        self.lower_inline_asm_model(instruction, &metadata, body, loc)?;
-        Ok(true)
+        Err(self.unsupported_inline_asm(instruction, loc))
     }
 
-    /// Redirect one inline-assembly site to its compiled model, or fail closed.
-    fn lower_inline_asm_model(
+    /// Redirect one inline-assembly site to its compiled model, if one matches.
+    fn try_lower_inline_asm_model(
         &mut self,
         instruction: InstructionValue<'ctx>,
         metadata: &super::asm_manifest::InlineAsmMetadata,
         body: &mut Vec<Stmt>,
         loc: Location,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Skip the lookup and site construction when no rules are configured, which is the
         // common case and keeps unmodelled assembly on the direct fail-closed path. The metadata
         // itself is decoded once by the caller and shared with manifest generation.
@@ -2171,13 +2172,20 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             )?;
             self.emit_call_result(instruction, function, arguments, body, loc)?;
             self.report.inline_asm_model(site, &mapping.model);
-            return Ok(());
+            return Ok(true);
         }
+        Ok(false)
+    }
 
+    fn unsupported_inline_asm(
+        &self,
+        instruction: InstructionValue<'ctx>,
+        loc: Location,
+    ) -> anyhow::Error {
         // Real target assembly may read or mutate memory through constraints and clobbers that
         // are not represented by its LLVM return value. Dropping it is therefore unsound even
         // when the caller permits selected approximations with `--unsound`; always fail closed.
-        Err(Diagnostic::unsupported_feature(
+        Diagnostic::unsupported_feature(
             UnsupportedFeature::InlineAsm,
             format!(
                 "unsupported inline asm {} in {}",
@@ -2190,7 +2198,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         )
         .with_symbol(self.function_name.clone())
         .with_location(loc)
-        .into())
+        .into()
     }
 
     fn nondeterministic_branches(&self, mut branches: Vec<Stmt>, loc: Location) -> Result<Stmt> {
