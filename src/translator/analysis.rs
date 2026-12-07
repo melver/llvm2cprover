@@ -327,7 +327,7 @@ fn pointer_only_accesses(
 
 /// Whether `typ` is a scalable vector or a (nested) array of them. GEPs cannot index structs
 /// containing scalable vectors, so arrays are the only other way to reach one.
-fn contains_scalable_vector(mut typ: LLVMTypeRef) -> bool {
+pub(super) fn contains_scalable_vector(mut typ: LLVMTypeRef) -> bool {
     while unsafe { LLVMGetTypeKind(typ) } == LLVMTypeKind::LLVMArrayTypeKind {
         typ = unsafe { LLVMGetElementType(typ) };
     }

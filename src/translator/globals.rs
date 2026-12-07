@@ -13,16 +13,21 @@ use inkwell::llvm_sys::LLVMOpcode;
 use inkwell::llvm_sys::LLVMTypeKind;
 use inkwell::llvm_sys::core::{
     LLVMConstBitCast, LLVMConstIntGetZExtValue, LLVMGetAggregateElement, LLVMGetConstOpcode,
-    LLVMGetGEPSourceElementType, LLVMGetIntTypeWidth, LLVMGetNumOperands, LLVMGetOperand,
-    LLVMGetTypeKind, LLVMIsAConstantExpr, LLVMIsAConstantInt, LLVMIsAGlobalVariable,
+    LLVMGetElementType, LLVMGetGEPSourceElementType, LLVMGetIntTypeWidth, LLVMGetNumOperands,
+    LLVMGetOperand, LLVMGetTypeKind, LLVMIsAConstantExpr, LLVMIsAConstantInt,
+    LLVMIsAGlobalVariable, LLVMStructGetTypeAtIndex,
 };
-use inkwell::types::{AsTypeRef, BasicTypeEnum};
+use inkwell::llvm_sys::prelude::LLVMTypeRef;
+use inkwell::llvm_sys::target::{LLVMABISizeOfType, LLVMOffsetOfElement};
+use inkwell::targets::TargetData;
+use inkwell::types::{AnyTypeEnum, AsTypeRef, BasicTypeEnum};
 use inkwell::values::{
     AnyValue, ArrayValue, AsValueRef, BasicValueEnum, FloatValue, FunctionValue, GlobalValue,
     IntValue, PointerValue, StructValue, VectorValue,
 };
 
 use super::Diagnostic;
+use super::analysis::contains_scalable_vector;
 use super::types::TypeLowerer;
 
 /// Lowers LLVM global initializers into GOTO expressions.
@@ -504,79 +509,109 @@ impl GlobalLowerer {
         let (base, indexes) = operands
             .split_first()
             .ok_or_else(|| self.unsupported(symbol, "malformed constant GEP initializer"))?;
-        let mut current = self.lower_gep_root(symbol, *base, lowerer, symbols, location)?;
+        let (mut current, root_type) =
+            self.lower_gep_root(symbol, *base, lowerer, symbols, location)?;
+        let src_type = unsafe { LLVMGetGEPSourceElementType(value.as_value_ref()) };
+        let indexes = indexes
+            .iter()
+            .map(|&index| self.constant_index(symbol, index, symbols))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        // With opaque pointers, byte-granularity GEPs use `i8` as the source element type
-        // and a single index that is a raw byte offset.  Typed GEPs (struct field navigation)
-        // have a non-i8 element type.  CBMC's array bounds checker uses element-count indexing,
-        // so byte GEPs must go through a `(char *)&base` cast rather than `base[byte_offset]`
-        // (which would be out of bounds for a 1-element wrapper array such as `fd_vm_t vm[1]`).
-        let src_elem_type = unsafe { LLVMGetGEPSourceElementType(value.as_value_ref()) };
-        let is_byte_gep = !src_elem_type.is_null()
-            && unsafe { LLVMGetTypeKind(src_elem_type) == LLVMTypeKind::LLVMIntegerTypeKind }
-            && unsafe { LLVMGetIntTypeWidth(src_elem_type) == 8 };
-
-        // Byte GEP: `getelementptr i8, ptr base, i64 N` — index is a raw byte offset.
-        // Use direct pointer arithmetic (`char* + N`) rather than array indexing
-        // (`char*[N]` = `address_of(*(char*+N))`).  The index/address_of round-trip
-        // creates a pointer that CBMC tracks as a 1-byte object; goto-instrument then
-        // statically proves wider loads/stores are out of bounds (`ASSERT false`) for
-        // large offsets into complex structs with embedded arrays.  Direct `+N` on a
-        // char* inherits the original allocation's full bounds.
-        if is_byte_gep {
-            let n = indexes
-                .first()
-                .map(|&idx| self.constant_index(symbol, idx, symbols))
-                .transpose()?
-                .unwrap_or(0);
-            let char_ptr = current.address_of().cast_to(Type::c_char().to_pointer());
-            let result = if n == 0 {
-                char_ptr
-            } else {
-                char_ptr.plus(Expr::int_constant(n, Type::ssize_t()))
-            };
-            return Ok(result.with_location(*location).cast_to(typ.clone()));
-        }
-
-        for (position, index) in indexes.iter().enumerate() {
-            let index = self.constant_index(symbol, *index, symbols)?;
-            let current_type = current.typ().clone();
-            let idx_expr = Expr::int_constant(index, Type::ssize_t());
-
-            if position == 0 {
-                if index == 0 {
-                    continue;
-                }
-                // LLVM uses a leading non-zero GEP index to step across array roots such as
-                // vtables and RTTI objects. Treat that first hop like ordinary array indexing
-                // instead of rejecting it as "not a field access".
+        // Walk the root's GOTO type only where it steps like the source type: index 0 into the
+        // root's own type, or any index into an array of the source type (vtables, RTTI), except
+        // bytes, which take the `char *` path below. The GOTO type must match too: a pointer-slot
+        // table is `[N x i8]` lowered as `void *[M]`.
+        let same_root = root_type.as_type_ref() == src_type;
+        let array_of_src = unsafe {
+            !(LLVMGetTypeKind(src_type) == LLVMTypeKind::LLVMIntegerTypeKind
+                && LLVMGetIntTypeWidth(src_type) == 8)
+                && LLVMGetTypeKind(root_type.as_type_ref()) == LLVMTypeKind::LLVMArrayTypeKind
+                && LLVMGetElementType(root_type.as_type_ref()) == src_type
+        };
+        if ((same_root && indexes.first().copied().unwrap_or(0) == 0) || array_of_src)
+            && lowerer.lower_any(root_type).ok().as_ref() == Some(current.typ())
+        {
+            for &index in &indexes[usize::from(same_root).min(indexes.len())..] {
+                let current_type = current.typ().clone();
                 if current_type.is_array_like() || current_type.is_vector() {
-                    current = current.index(idx_expr);
-                    continue;
+                    current = current.index(Expr::int_constant(index, Type::ssize_t()));
+                } else if current_type.is_struct_like()
+                    && let Ok(index) = u32::try_from(index)
+                {
+                    current = current.member(format!("field{index}"), symbols);
+                } else {
+                    return Err(self.unsupported(
+                        symbol,
+                        format!("unsupported constant GEP step on type {current_type:?}"),
+                    ));
                 }
-                return Err(
-                    self.unsupported(symbol, "unsupported non-zero root index in constant GEP")
-                );
             }
-
-            if current_type.is_array_like() || current_type.is_vector() {
-                current = current.index(idx_expr);
-            } else if current_type.is_struct_like()
-                && let Ok(index) = u32::try_from(index)
-            {
-                current = current.member(format!("field{index}"), symbols);
-            } else {
-                return Err(self.unsupported(
-                    symbol,
-                    format!("unsupported constant GEP step on type {current_type:?}"),
-                ));
-            }
+            return Ok(current
+                .address_of()
+                .with_location(*location)
+                .cast_to(typ.clone()));
         }
 
-        Ok(current
-            .address_of()
-            .with_location(*location)
-            .cast_to(typ.clone()))
+        // Otherwise fold the indices to a byte offset through the data layout. Use direct pointer
+        // arithmetic (`char* + N`) rather than array indexing (`char*[N]` =
+        // `address_of(*(char*+N))`): the index/address_of round-trip creates a pointer that CBMC
+        // tracks as a 1-byte object, and goto-instrument then statically proves wider accesses at
+        // large offsets out of bounds (`ASSERT false`). Direct `+N` keeps the object's bounds.
+        let n = self.const_gep_offset(symbol, src_type, &indexes, lowerer, symbols)?;
+        let char_ptr = current.address_of().cast_to(Type::c_char().to_pointer());
+        let result = if n == 0 {
+            char_ptr
+        } else {
+            char_ptr.plus(Expr::int_constant(n, Type::ssize_t()))
+        };
+        Ok(result.with_location(*location).cast_to(typ.clone()))
+    }
+
+    /// The byte offset of constant GEP `indexes` over `src_type`, wrapped to the pointer width.
+    fn const_gep_offset(
+        &self,
+        symbol: &str,
+        mut src_type: LLVMTypeRef,
+        indexes: &[i64],
+        lowerer: &TypeLowerer,
+        symbols: &SymbolTable,
+    ) -> std::result::Result<i64, Diagnostic> {
+        // A module without a data layout string uses LLVM's default layout.
+        let default;
+        let td = match lowerer.target_data() {
+            Some(target) => target,
+            None => {
+                default = TargetData::create("");
+                &default
+            }
+        }
+        .as_mut_ptr();
+        // LLVM aborts on the size of a scalable vector; every type below is nested in `src_type`.
+        if contains_scalable_vector(src_type) {
+            return Err(self.unsupported(symbol, "constant GEP over a scalable vector"));
+        }
+        let mut offset = 0_i64;
+        for (position, &index) in indexes.iter().enumerate() {
+            let kind = unsafe { LLVMGetTypeKind(src_type) };
+            let stride = if position == 0 {
+                unsafe { LLVMABISizeOfType(td, src_type) }
+            } else if kind == LLVMTypeKind::LLVMArrayTypeKind {
+                src_type = unsafe { LLVMGetElementType(src_type) };
+                unsafe { LLVMABISizeOfType(td, src_type) }
+            } else if kind == LLVMTypeKind::LLVMStructTypeKind
+                && let Ok(field) = u32::try_from(index)
+            {
+                let field_offset = unsafe { LLVMOffsetOfElement(td, src_type, field) };
+                offset = offset.wrapping_add(field_offset as i64);
+                src_type = unsafe { LLVMStructGetTypeAtIndex(src_type, field) };
+                continue;
+            } else {
+                return Err(self.unsupported(symbol, "unsupported constant GEP step"));
+            };
+            offset = offset.wrapping_add(index.wrapping_mul(stride as i64));
+        }
+        let shift = 64 - symbols.machine_model().pointer_width;
+        Ok(offset << shift >> shift)
     }
 
     fn lower_gep_root<'ctx>(
@@ -586,7 +621,7 @@ impl GlobalLowerer {
         lowerer: &mut TypeLowerer,
         symbols: &SymbolTable,
         location: &Location,
-    ) -> std::result::Result<Expr, Diagnostic> {
+    ) -> std::result::Result<(Expr, AnyTypeEnum<'ctx>), Diagnostic> {
         match base {
             BasicValueEnum::PointerValue(base) => {
                 self.lower_gep_root_pointer(symbol, base, lowerer, symbols, location)
@@ -602,14 +637,13 @@ impl GlobalLowerer {
         lowerer: &mut TypeLowerer,
         symbols: &SymbolTable,
         location: &Location,
-    ) -> std::result::Result<Expr, Diagnostic> {
+    ) -> std::result::Result<(Expr, AnyTypeEnum<'ctx>), Diagnostic> {
         let raw = value.as_value_ref();
 
         if unsafe { !LLVMIsAGlobalVariable(raw).is_null() } {
             let global = unsafe { GlobalValue::new(raw) };
-            return Ok(self
-                .global_symbol_expr(global, lowerer, symbols)?
-                .with_location(*location));
+            let expr = self.global_symbol_expr(global, lowerer, symbols)?;
+            return Ok((expr.with_location(*location), global.get_value_type()));
         }
 
         if is_constant_expr(value.as_value_ref()) {
