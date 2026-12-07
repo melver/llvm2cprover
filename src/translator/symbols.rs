@@ -268,8 +268,22 @@ impl SymbolBuilder {
             enforcements,
             replacements,
         )?;
-        let mut instructions =
-            InstructionLowerer::new(contracts, &replacement_map, unsound, fp_dispatch, report);
+        // Only `__cxa_throw`, `__cxa_rethrow`, and `resume` (which needs a personality) raise.
+        let may_raise = module.get_functions().any(|function| {
+            function.has_personality_function()
+                || matches!(
+                    function.get_name().to_bytes(),
+                    b"__cxa_throw" | b"__cxa_rethrow"
+                )
+        });
+        let mut instructions = InstructionLowerer::new(
+            contracts,
+            &replacement_map,
+            unsound,
+            fp_dispatch,
+            report,
+            may_raise,
+        );
         for function in module.get_functions() {
             let should_lower = match cone {
                 Some(cone) => cone

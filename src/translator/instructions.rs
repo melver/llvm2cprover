@@ -29,7 +29,7 @@ use cprover_bindings::goto_program::{
 use inkwell::AtomicRMWBinOp;
 use inkwell::FloatPredicate;
 use inkwell::IntPredicate;
-use inkwell::attributes::AttributeLoc;
+use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::basic_block::BasicBlock;
 use inkwell::llvm_sys::LLVMTypeKind;
 use inkwell::llvm_sys::core::{
@@ -71,6 +71,8 @@ pub struct InstructionLowerer<'a> {
     unsound: &'a UnsoundOptions,
     fp_dispatch: Option<&'a FpDispatch>,
     report: &'a mut ReportCollector,
+    /// Whether the module has an EH construct that can raise an exception.
+    may_raise: bool,
 }
 
 impl<'a> InstructionLowerer<'a> {
@@ -81,6 +83,7 @@ impl<'a> InstructionLowerer<'a> {
         unsound: &'a UnsoundOptions,
         fp_dispatch: Option<&'a FpDispatch>,
         report: &'a mut ReportCollector,
+        may_raise: bool,
     ) -> Self {
         Self {
             contracts,
@@ -88,6 +91,7 @@ impl<'a> InstructionLowerer<'a> {
             unsound,
             fp_dispatch,
             report,
+            may_raise,
         }
     }
 
@@ -109,6 +113,7 @@ impl<'a> InstructionLowerer<'a> {
             self.unsound,
             self.fp_dispatch,
             self.report,
+            self.may_raise,
         )
         .lower()
     }
@@ -126,6 +131,7 @@ struct FunctionLowerer<'a, 'ctx, 'c> {
     unsound: &'c UnsoundOptions,
     fp_dispatch: Option<&'c FpDispatch>,
     report: &'c mut ReportCollector,
+    may_raise: bool,
     suppress_contracts: bool,
     block_labels: HashMap<BasicBlock<'ctx>, String>,
     current_block: Option<BasicBlock<'ctx>>,
@@ -155,6 +161,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         unsound: &'c UnsoundOptions,
         fp_dispatch: Option<&'c FpDispatch>,
         report: &'c mut ReportCollector,
+        may_raise: bool,
     ) -> Self {
         let function_name = function.get_name().to_string_lossy().into_owned();
         Self {
@@ -171,6 +178,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             unsound,
             fp_dispatch,
             report,
+            may_raise,
             block_labels: HashMap::new(),
             current_block: None,
             values: HashMap::new(),
@@ -1768,7 +1776,11 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 && self.try_lower_special_call(instruction, &callee_name, &args, body)?
             {
                 self.report.resolved_function(&callee_name);
-                return Ok(());
+                if super::is_reserved(&callee_name) {
+                    // Intrinsics and CBMC builtins never raise.
+                    return Ok(());
+                }
+                return self.propagate_exception(instruction, call, body, loc);
             }
 
             let contract = (!self.suppress_contracts)
@@ -1800,6 +1812,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             });
             let function_expr = self.function_expr(effective_callee, loc)?;
             self.emit_call_result(instruction, function_expr, args.clone(), body, loc)?;
+            self.propagate_exception(instruction, call, body, loc)?;
             if let Some(contract) = &contract
                 && replacement.is_none()
             {
@@ -1819,7 +1832,8 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         let args = (0..call.count_arguments())
             .map(|index| self.lower_operand(instruction, index))
             .collect::<Result<Vec<_>>>()?;
-        self.lower_indirect_call(instruction, raw_callee, args, body, loc)
+        self.lower_indirect_call(instruction, raw_callee, args, body, loc)?;
+        self.propagate_exception(instruction, call, body, loc)
     }
 
     fn lower_indirect_call(
@@ -2145,6 +2159,13 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             self.symbols,
         );
         body.push(Stmt::assign(result.clone(), result_expr, loc));
+        // The pad has caught the exception: calls in it must not see it in flight. `resume` and
+        // `__cxa_rethrow` raise it again from the record.
+        body.push(Stmt::assign(
+            self.eh_active_expr(loc)?,
+            Expr::bool_false(),
+            loc,
+        ));
         self.aggregates
             .insert(instruction.as_value_ref() as usize, vec![exn, selector]);
         Ok(())
@@ -2160,7 +2181,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         let exn = self.project_aggregate_value(exception.clone(), &[0])?;
         let selector = self.project_aggregate_value(exception, &[1])?;
         self.raise_exception(exn, selector, body, loc)?;
-        body.push(self.exceptional_return(loc)?);
+        body.push(self.unwind_out_of_function(loc)?);
         Ok(())
     }
 
@@ -2693,7 +2714,20 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 self.unsupported_intrinsic(callee_name, "missing __cxa_throw exception object")
             })?;
             self.raise_exception(exn, Expr::int_constant(1, Type::c_int()), body, loc)?;
-            body.push(self.exceptional_return(loc)?);
+            return Ok(true);
+        }
+
+        if callee_name == "__cxa_rethrow" {
+            // `eh_ptr` is still the caught exception unless a nested handler ended it, which the
+            // single-record model cannot restore.
+            let exn = self.eh_ptr_expr(loc)?;
+            body.push(Stmt::assert(
+                exn.clone().neq(Type::void_pointer().null()),
+                "exception",
+                "rethrow of a handled exception",
+                loc,
+            ));
+            self.raise_exception(exn, self.eh_selector_expr(loc)?, body, loc)?;
             return Ok(true);
         }
 
@@ -4922,6 +4956,46 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         Ok(())
     }
 
+    /// After a call that may unwind, an exception it raised keeps unwinding: the caller returns,
+    /// or, if the caller is `nounwind` (where LLVM makes unwinding undefined), fails.
+    fn propagate_exception(
+        &mut self,
+        instruction: InstructionValue<'ctx>,
+        call: CallSiteValue<'ctx>,
+        body: &mut Vec<Stmt>,
+        loc: Location,
+    ) -> Result<()> {
+        let nounwind = Attribute::get_named_enum_kind_id("nounwind");
+        if call
+            .get_enum_attribute(AttributeLoc::Function, nounwind)
+            .is_some()
+            || super::direct_callee(instruction).is_some_and(is_nounwind)
+            || (!self.may_raise && is_nounwind(self.function))
+        {
+            return Ok(());
+        }
+        let unwind = self.unwind_out_of_function(loc)?;
+        let active = self.eh_active_expr(loc)?.cast_to(Type::bool());
+        body.push(Stmt::if_then_else(active, unwind, None, loc));
+        Ok(())
+    }
+
+    /// Leave the function with the exception in flight; unwinding out of a `nounwind` function
+    /// is undefined behavior, so that fails a property instead.
+    fn unwind_out_of_function(&mut self, loc: Location) -> Result<Stmt> {
+        if !is_nounwind(self.function) {
+            return self.exceptional_return(loc);
+        }
+        let message = format!("exception unwinds out of nounwind {}", self.function_name);
+        Ok(Stmt::block(
+            vec![
+                Stmt::assert_false("unwind", &message, loc),
+                Stmt::assume(Expr::bool_false(), loc),
+            ],
+            loc,
+        ))
+    }
+
     fn exceptional_return(&mut self, loc: Location) -> Result<Stmt> {
         let return_type = self.lowered_return_type();
         Ok(if return_type == Type::empty() {
@@ -5704,6 +5778,13 @@ const UNLOWERED_EXPRESSION_BUILTINS: &[&str] = &[
     // Other.
     "enum_is_in_range", "equal", "typed_target",
 ];
+
+fn is_nounwind(function: FunctionValue<'_>) -> bool {
+    let nounwind = Attribute::get_named_enum_kind_id("nounwind");
+    function
+        .get_enum_attribute(AttributeLoc::Function, nounwind)
+        .is_some()
+}
 
 /// Calls that are assertion failures, as `(property, message)`: each lowers to `ASSERT false`.
 /// The list is explicit; there is no heuristic such as `noreturn`, which also covers `exit`.

@@ -210,6 +210,18 @@ Atomic accesses ignore their memory ordering, and `fence` lowers to a no-op.
 That is exact under CBMC's default sequentially consistent memory model and
 over-approximates behaviors under weaker `--mm` models.
 
+C++ exceptions use one in-flight exception record per thread. `__cxa_throw`
+and `resume` raise it. While it is in flight, a call that may unwind returns
+from its caller, and an `invoke` branches to its landing pad. Landing pads take
+only catch-all and cleanup clauses. A landing pad takes the exception out of
+flight, and `__cxa_end_catch` clears the record. `__cxa_rethrow` raises the
+caught exception again; it fails an assertion if a nested handler already
+ended it. Unwinding out of a `nounwind` function fails a property, except in
+modules without EH constructs, so an exception from another linked translation
+unit unwinding through such a function goes unchecked. Undefined functions,
+including other EH runtime entry points such as `std::rethrow_exception`, never
+raise.
+
 Known divergences from CBMC on C sources:
 
 - Signed overflow outside division, out-of-range shifts, and out-of-range
