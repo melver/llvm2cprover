@@ -17,7 +17,7 @@
 //! implementation fail-closed without duplicating feature knowledge in two
 //! places.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::path::PathBuf;
@@ -479,7 +479,7 @@ fn validate_assigns_instruction(
                 Some(Operand::Value(value)) => value,
                 _ => bail!("store in assigns helper `{helper}` has no pointer destination"),
             };
-            if !is_local_alloca_derived(destination) {
+            if local_alloca_root(destination).is_none() {
                 bail!("assigns helper `{helper}` for `{target}` writes nonlocal state");
             }
         }
@@ -514,7 +514,7 @@ fn validate_assigns_instruction(
         InstructionOpcode::Return => {
             if let Some(Operand::Value(value)) = instruction.get_operand(0)
                 && value.get_type().is_pointer_type()
-                && is_local_alloca_derived(value)
+                && may_be_local_alloca(value, &mut HashSet::new())
             {
                 bail!(
                     "assigns helper `{helper}` for `{target}` returns a pointer to its own local allocation"
@@ -526,20 +526,70 @@ fn validate_assigns_instruction(
     Ok(())
 }
 
-fn is_local_alloca_derived(value: BasicValueEnum<'_>) -> bool {
+/// The alloca `value` must point into, if any.
+fn local_alloca_root(value: BasicValueEnum<'_>) -> Option<InstructionValue<'_>> {
+    let instruction = value.as_instruction_value()?;
+    match instruction.get_opcode() {
+        InstructionOpcode::Alloca => Some(instruction),
+        InstructionOpcode::BitCast
+        | InstructionOpcode::AddrSpaceCast
+        | InstructionOpcode::GetElementPtr => local_alloca_root(value_operand(instruction, 0)?),
+        _ => None,
+    }
+}
+
+/// Whether `value` may point into the helper's own frame. Pointers reloaded from a local slot are
+/// followed through every store into that slot; instructions not seen through (`alloca`,
+/// `inttoptr`, ...) count as local.
+fn may_be_local_alloca<'ctx>(
+    value: BasicValueEnum<'ctx>,
+    visited: &mut HashSet<InstructionValue<'ctx>>,
+) -> bool {
     let Some(instruction) = value.as_instruction_value() else {
         return false;
     };
+    if !visited.insert(instruction) {
+        return false;
+    }
+    let mut any_local = |mut indices: std::ops::Range<u32>| {
+        indices.any(|index| {
+            value_operand(instruction, index)
+                .is_some_and(|value| may_be_local_alloca(value, visited))
+        })
+    };
     match instruction.get_opcode() {
-        InstructionOpcode::Alloca => true,
         InstructionOpcode::BitCast
         | InstructionOpcode::AddrSpaceCast
-        | InstructionOpcode::GetElementPtr => match instruction.get_operand(0) {
-            Some(Operand::Value(base)) => is_local_alloca_derived(base),
-            _ => false,
-        },
-        _ => false,
+        | InstructionOpcode::GetElementPtr => any_local(0..1),
+        InstructionOpcode::Select => any_local(1..3),
+        InstructionOpcode::Phi => any_local(0..instruction.get_num_operands()),
+        InstructionOpcode::Load => {
+            let Some(address) = value_operand(instruction, 0) else {
+                return true;
+            };
+            let Some(slot) = local_alloca_root(address) else {
+                return may_be_local_alloca(address, visited);
+            };
+            // Validation admits no other writes to local memory than these stores.
+            let function = slot.get_parent().and_then(|block| block.get_parent());
+            let mut stores = function
+                .into_iter()
+                .flat_map(|function| function.get_basic_blocks())
+                .flat_map(|block| block.get_instructions())
+                .filter(|store| {
+                    store.get_opcode() == InstructionOpcode::Store
+                        && value_operand(*store, 1).and_then(local_alloca_root) == Some(slot)
+                });
+            stores.any(|store| {
+                value_operand(store, 0).is_none_or(|stored| may_be_local_alloca(stored, visited))
+            })
+        }
+        _ => true,
     }
+}
+
+fn value_operand(instruction: InstructionValue<'_>, index: u32) -> Option<BasicValueEnum<'_>> {
+    instruction.get_operand(index)?.value()
 }
 
 fn validate_contract_enforcement_runtime(

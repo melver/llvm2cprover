@@ -855,7 +855,8 @@ fn synthesize_enforcement_harness(
 
 /// Apply the frame described by each assigns helper.
 ///
-/// Call each assigns helper to compute one writable lvalue, then assign it a nondeterministic value.
+/// Call every assigns helper in the pre-state to compute one writable lvalue each, then assign
+/// each a nondeterministic value.
 fn assigns_helper_calls(
     symbols: &mut SymbolTable,
     function: &str,
@@ -864,6 +865,7 @@ fn assigns_helper_calls(
     loc: Location,
 ) -> Result<Vec<Stmt>> {
     let mut statements = Vec::new();
+    let mut havocs = Vec::new();
     for (index, helper) in contract.assigns.iter().flatten().enumerate() {
         let helper_symbol = symbols
             .lookup(helper.as_str())
@@ -895,12 +897,13 @@ fn assigns_helper_calls(
             arguments,
             loc,
         ));
-        statements.push(Stmt::assign(
+        havocs.push(Stmt::assign(
             lvalue.clone(),
             util::nondet_expr(lvalue.typ().clone(), symbols),
             loc,
         ));
     }
+    statements.extend(havocs);
     Ok(statements)
 }
 

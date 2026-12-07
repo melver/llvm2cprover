@@ -389,7 +389,8 @@ definition returning a pointer to one concrete, nonlocal writable object. Use
 multiple helpers for multiple objects and `assigns = []` for an explicitly pure
 function. Translation rejects nonlocal helper stores, volatile or atomic
 accesses, fences, memory-writing intrinsics, potentially side-effecting calls,
-and pointers into the helper's own stack frame.
+and returned pointers that may point into the helper's own stack frame,
+including through local spill slots, `select`, `phi`, or `inttoptr`.
 
 LLVM uses opaque pointers, so an assigns helper's IR must retain enough
 information to recover the pointee type. In C, `return p + 0` retains the
@@ -411,10 +412,10 @@ cbmc increment.goto --function main
 ```
 
 The original target body remains in the GOTO program. A replacement asserts
-`requires`, captures the snapshot, evaluates each `assigns` helper and havocs
-its returned object, creates a nondeterministic result, assumes `ensures`, and
-returns that result. The manifest must contain an explicit `assigns` key.
-Replacement and `model` are mutually exclusive.
+`requires`, captures the snapshot, evaluates every `assigns` helper in the
+pre-state, then havocs their returned objects, creates a nondeterministic
+result, assumes `ensures`, and returns that result. The manifest must contain
+an explicit `assigns` key. Replacement and `model` are mutually exclusive.
 
 For variadic targets, helpers summarize the fixed parameters and the
 replacement ignores extra arguments. Native assigns metadata is not available
