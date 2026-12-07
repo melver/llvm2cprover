@@ -17,6 +17,8 @@ use cprover_bindings::goto_program::SymbolTable;
 use inkwell::module::Module;
 use inkwell::values::AsValueRef;
 
+use super::is_reserved;
+
 #[derive(Clone, Copy)]
 enum ModuleSymbol<'ctx> {
     Function(inkwell::values::FunctionValue<'ctx>),
@@ -161,12 +163,6 @@ fn validate_mapping(
         }
     }
     Ok(())
-}
-
-fn is_reserved(name: &str) -> bool {
-    name.starts_with("llvm.")
-        || name.starts_with("__CPROVER_")
-        || name.starts_with("__llvm2cprover_")
 }
 
 #[cfg(test)]

@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::{fs, io::Read};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use cprover_bindings::goto_program::{Location, Type};
+use cprover_bindings::goto_program::{BuiltinFn, Location, Type};
 use cprover_bindings::irep::goto_binary_serde::write_goto_binary_file_with_functions;
 use inkwell::context::Context;
 use inkwell::llvm_sys::LLVMAtomicOrdering;
@@ -72,6 +72,27 @@ pub(crate) fn is_metadata_noop_intrinsic(name: &str) -> bool {
         || name.starts_with("llvm.experimental.noalias.scope.decl")
         || name == "llvm.codeview.annotation"
         || name == "llvm.fake.use"
+}
+
+/// LLVM intrinsics, CBMC builtins, and llvm2cprover's runtime: never renamed, overridden, or
+/// defined by the input.
+pub(super) fn is_reserved(name: &str) -> bool {
+    name.starts_with("llvm.")
+        || name.starts_with("__CPROVER_")
+        || name.starts_with("__llvm2cprover_")
+}
+
+/// The C runtime functions a call to `callee` may be lowered to, in order of preference. A module
+/// definition of one runs instead of CBMC's model.
+pub(super) fn runtime_callees(callee: &str) -> &'static [&'static str] {
+    match callee {
+        // `llvm.memcpy` permits `src == dst`, which `memmove` handles too.
+        _ if callee.starts_with("llvm.memcpy") => &["memcpy", "memmove"],
+        _ if callee.starts_with("llvm.memmove") => &["memmove"],
+        _ if callee.starts_with("llvm.memset") => &["memset"],
+        "__cxa_allocate_exception" => &["malloc"],
+        _ => &[],
+    }
 }
 
 /// Peel `GlobalAlias` wrappers (`@a = alias ..., ptr @target`) to their aliasee.
@@ -284,6 +305,26 @@ impl Translator {
             &self.config.enforce_contract,
             cone.as_ref(),
         )?;
+        if self.config.esbmc
+            && let Some(name) = BuiltinFn::list_all()
+                .iter()
+                .map(ToString::to_string)
+                .find(|name| {
+                    module
+                        .get_function(name)
+                        .is_some_and(|function| function.count_basic_blocks() != 0)
+                        && cone
+                            .as_ref()
+                            .is_none_or(|c| c.lowered_functions.contains(name))
+                })
+        {
+            // ESBMC binds its own libc models by name, silently replacing the definition.
+            return Err(Diagnostic::unsupported_feature(
+                UnsupportedFeature::Instruction,
+                format!("unsupported for ESBMC: definition of `{name}`, which ESBMC models"),
+            )
+            .into());
+        }
         let output = util::output_path(&input, self.config.output.as_deref());
         if self.config.report.as_deref() == Some(output.as_path()) {
             bail!("--report must not overwrite the GOTO output");

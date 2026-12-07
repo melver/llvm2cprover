@@ -165,7 +165,14 @@ impl SymbolBuilder {
             {
                 continue;
             }
-            if symbols.lookup(name.as_str()).is_some() {
+            let defined = function.count_basic_blocks() != 0;
+            if defined && super::is_reserved(&name) && name != super::structors::GLOBAL_CTORS {
+                bail!("definition of `{name}` enters a reserved runtime or intrinsic namespace");
+            }
+            let seeded = symbols
+                .lookup(name.as_str())
+                .map(|seeded| seeded.typ.clone());
+            if let Some(seeded) = &seeded {
                 if contracts.is_helper(&name) {
                     // Keeping the builtin would silently discard the compiled helper body that
                     // the manifest binds, so every helper class fails closed here.
@@ -175,7 +182,12 @@ impl SymbolBuilder {
                 }
                 // CBMC and `cprover_bindings` seed builtin declarations up front. Keep those
                 // canonical symbols instead of trying to re-declare the same name from LLVM IR.
-                continue;
+                if !defined {
+                    continue;
+                }
+                if !seeded.is_code() {
+                    bail!("function `{name}` collides with a predeclared runtime symbol");
+                }
             }
             let typ = self
                 .lower_function_symbol(function)
@@ -185,11 +197,36 @@ impl SymbolBuilder {
                 name.clone(),
                 typ,
                 None,
-                name,
+                name.clone(),
                 util::function_location(function),
             )
-            .with_is_extern(function.count_basic_blocks() == 0);
-            symbols.insert(symbol);
+            .with_is_extern(!defined);
+            let Some(seeded) = seeded else {
+                symbols.insert(symbol);
+                continue;
+            };
+            // A definition replaces the seeded runtime model, as linking it would. It must keep the
+            // model's ABI, which callers outside this module and CBMC's library are built against.
+            // LLVM integers carry no signedness, so `i32` matches the model's `int`.
+            let mm = symbols.machine_model();
+            let compatible = |actual: Option<&Type>, model: Option<&Type>| {
+                actual.zip(model).is_some_and(|(actual, model)| {
+                    crate::contracts::inject::return_types_are_call_compatible(actual, model, mm)
+                })
+            };
+            let (params, model) = (symbol.typ.parameters(), seeded.parameters());
+            let compatible = symbol.typ.is_code()
+                && params.map(Vec::len) == model.map(Vec::len)
+                && compatible(symbol.typ.return_type(), seeded.return_type())
+                && (params
+                    .into_iter()
+                    .flatten()
+                    .zip(model.into_iter().flatten()))
+                .all(|(param, model)| compatible(Some(param.typ()), Some(model.typ())));
+            if !compatible {
+                bail!("definition of `{name}` does not match the signature of its runtime model");
+            }
+            symbols.replace(|_| true, symbol);
         }
 
         // Lower global initializers after all global and function symbols are registered so
@@ -854,6 +891,16 @@ impl<'ctx> ConeBuilder<'_, 'ctx> {
                             continue;
                         }
                         self.mark_function_reachable(&callee_name);
+                        // As `lower_runtime_call` picks it: the first defined runtime callee.
+                        if let Some(&runtime) =
+                            super::runtime_callees(&callee_name).iter().find(|&&name| {
+                                self.functions
+                                    .get(name)
+                                    .is_some_and(|function| function.count_basic_blocks() != 0)
+                            })
+                        {
+                            self.mark_function_reachable(runtime);
+                        }
                     } else {
                         self.visit_constant_value(raw_callee);
                     }

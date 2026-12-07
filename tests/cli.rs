@@ -1135,3 +1135,21 @@ fn esbmc_rejects_global_ctors() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("llvm.global_ctors"));
 }
+
+#[test]
+fn esbmc_rejects_runtime_override() {
+    // ESBMC binds its own `memmove` model by name, so the definition would be silently replaced.
+    let input = input_file(concat!(
+        "define ptr @memmove(ptr %d, ptr %s, i64 %n) {\n  ret ptr %d\n}\n",
+        "define i32 @main() {\n",
+        "  %r = call ptr @memmove(ptr null, ptr null, i64 0)\n  ret i32 0\n}\n",
+    ));
+    let output = Command::new(env!("CARGO_BIN_EXE_llvm2cprover"))
+        .args(["--esbmc", "-o", "/dev/null"])
+        .arg(&input)
+        .output()
+        .expect("failed to run llvm2cprover");
+    let _ = fs::remove_file(&input);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("`memmove`"));
+}

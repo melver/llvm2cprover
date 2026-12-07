@@ -15,7 +15,7 @@ use inkwell::values::{AsValueRef, BasicValueEnum, FunctionValue, GlobalValue};
 use super::{Diagnostic, UnsupportedFeature, unwrap_global_alias};
 use crate::{UnsoundFeature, UnsoundOptions};
 
-const GLOBAL_CTORS: &str = "__llvm2cprover_global_ctors";
+pub(super) const GLOBAL_CTORS: &str = "__llvm2cprover_global_ctors";
 
 /// Replace `llvm.global_ctors` with one function, `{prefix}{GLOBAL_CTORS}`, that calls the
 /// constructors in priority order, and return its name (`None` without constructors). The

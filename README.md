@@ -97,8 +97,10 @@ cbmc old.goto --function old_main
 ```
 
 External declarations, LLVM intrinsics, `__CPROVER_*` builtins, and
-llvm2cprover runtime symbols remain shared. Contract manifests keep naming the
-original LLVM symbols, so one manifest serves every variant; `--entry`,
+llvm2cprover runtime symbols remain shared. Renamed definitions of C runtime
+functions stay ordinary functions, so intrinsics such as `llvm.memcpy` no
+longer call them (see [Semantics](#semantics)). Contract manifests keep naming
+the original LLVM symbols, so one manifest serves every variant; `--entry`,
 `--replace-with-contract` and `--enforce-contract` name the prefixed symbols.
 A manifest name that is not an original symbol is used as written, so a
 manifest may also name the prefixed symbols of one specific variant.
@@ -160,8 +162,10 @@ table, which CBMC (and `goto-cc`) goto-convert on load. `--goto-convert` also
 emits the converted instruction lists, which other consumers require; CBMC
 then uses them as they are. `--esbmc` implies `--goto-convert` for
 [ESBMC](https://github.com/esbmc/esbmc) (8.x or later reads CBMC binaries). It
-rejects `--enforce-contract` (frame checking needs CBMC's DFCC pass) and
-`llvm.global_ctors` (ESBMC ignores CBMC constructor functions). Pass
+rejects `--enforce-contract` (frame checking needs CBMC's DFCC pass),
+`llvm.global_ctors` (ESBMC ignores CBMC constructor functions), and
+definitions of C runtime functions it models by name, such as `memmove`
+(ESBMC would replace them). Pass
 `--function` explicitly to ESBMC:
 
 ```sh
@@ -178,6 +182,18 @@ differently, LLVM semantics win.
 
 Undefined functions outside CBMC's built-in library return nondet values and
 have no other effect; `--report` lists them.
+
+A module's definition of a C runtime function replaces the model CBMC or
+llvm2cprover would use, as linking it would, and must keep the model's
+signature. Calls then run the definition: this covers `__assert_fail`, the
+`__cxa_*` exception hooks, `malloc` for `__cxa_allocate_exception`, and
+`memcpy`, `memmove`, or `memset` for the matching intrinsic (`llvm.memcpy`
+falls back to `memmove`; a contract on the definition fails closed there).
+Other intrinsics that would lower to a defined model, such as `llvm.sqrt` with
+a defined `sqrt`, fail closed. Because CBMC models `abort()` as `assume(0)`, a
+linked libc `__assert_fail` that ends in `abort()` fails no property. Rust core
+panic entry points stay failures even when defined, and defining a name that
+starts with `llvm.`, `__CPROVER_`, or `__llvm2cprover_` fails closed.
 
 Undefined behavior follows LLVM's split:
 

@@ -33,12 +33,12 @@ use inkwell::attributes::AttributeLoc;
 use inkwell::basic_block::BasicBlock;
 use inkwell::llvm_sys::LLVMTypeKind;
 use inkwell::llvm_sys::core::{
-    LLVMGetCalledFunctionType, LLVMGetCalledValue, LLVMGetClause, LLVMGetMaskValue, LLVMGetNSW,
-    LLVMGetNUW, LLVMGetNormalDest, LLVMGetNumArgOperands, LLVMGetNumClauses,
-    LLVMGetNumOperandBundles, LLVMGetNumSuccessors, LLVMGetOperand, LLVMGetSuccessor,
-    LLVMGetSwitchCaseValue, LLVMGetTypeKind, LLVMGetUnwindDest, LLVMIsAConstantDataSequential,
-    LLVMIsAConstantExpr, LLVMIsAGlobalVariable, LLVMIsAInlineAsm, LLVMIsCleanup, LLVMIsUndef,
-    LLVMTypeOf,
+    LLVMCountBasicBlocks, LLVMGetCalledFunctionType, LLVMGetCalledValue, LLVMGetClause,
+    LLVMGetGlobalParent, LLVMGetMaskValue, LLVMGetNSW, LLVMGetNUW, LLVMGetNamedFunction,
+    LLVMGetNormalDest, LLVMGetNumArgOperands, LLVMGetNumClauses, LLVMGetNumOperandBundles,
+    LLVMGetNumSuccessors, LLVMGetOperand, LLVMGetSuccessor, LLVMGetSwitchCaseValue,
+    LLVMGetTypeKind, LLVMGetUnwindDest, LLVMIsAConstantDataSequential, LLVMIsAConstantExpr,
+    LLVMIsAGlobalVariable, LLVMIsAInlineAsm, LLVMIsCleanup, LLVMIsUndef, LLVMTypeOf,
 };
 use inkwell::llvm_sys::prelude::{LLVMBasicBlockRef, LLVMValueRef};
 use inkwell::types::{AnyType, AnyTypeEnum, BasicTypeEnum, FunctionType};
@@ -2602,6 +2602,14 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             // An explicit manifest `model` takes precedence over the built-in lowering.
             return Ok(false);
         }
+        if !super::is_reserved(callee_name)
+            && !is_rust_panic_symbol(callee_name)
+            && super::direct_callee(instruction).is_some_and(|f| f.count_basic_blocks() != 0)
+        {
+            // The module's own C runtime function (`__assert_fail`, `__cxa_throw`, `memmove`)
+            // runs as linked. Rust core panics stay failures: user code cannot define them.
+            return Ok(false);
+        }
         let loc = self.instruction_location(instruction);
         if callee_name == "__cxa_throw" {
             let exn = args.first().cloned().ok_or_else(|| {
@@ -2613,7 +2621,8 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         }
 
         if callee_name == "__cxa_allocate_exception" {
-            self.lower_builtin_call(
+            self.lower_runtime_call(
+                callee_name,
                 BuiltinFn::Malloc,
                 args.get(0..1).unwrap_or(&[]),
                 instruction,
@@ -2977,7 +2986,13 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 "memcpy src/dst overlap",
                 loc,
             ));
-            self.lower_builtin_call(BuiltinFn::Memmove, &args[..3], instruction, body)?;
+            self.lower_runtime_call(
+                callee_name,
+                BuiltinFn::Memmove,
+                &args[..3],
+                instruction,
+                body,
+            )?;
             return Ok(true);
         }
 
@@ -2988,7 +3003,8 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             {
                 return Ok(true);
             }
-            self.lower_builtin_call(
+            self.lower_runtime_call(
+                callee_name,
                 BuiltinFn::Memmove,
                 args.get(0..3).unwrap_or(&[]),
                 instruction,
@@ -3001,7 +3017,8 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             if self.is_zero_length_memory_intrinsic(args) {
                 return Ok(true);
             }
-            self.lower_builtin_call(
+            self.lower_runtime_call(
+                callee_name,
                 BuiltinFn::Memset,
                 args.get(0..3).unwrap_or(&[]),
                 instruction,
@@ -3455,6 +3472,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         };
         // CBMC's libm builtins are scalar: call one per lane into a temp, then rebuild the vector.
         let loc = self.instruction_location(instruction);
+        self.reject_defined_builtin(builtin, loc)?;
         let mut lanes = Vec::new();
         for i in 0..result_type.len().unwrap_or(0) as usize {
             // Scalar operands (the `powi` exponent) apply to every lane.
@@ -3487,6 +3505,75 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         self.assign_result(instruction, body, value)
     }
 
+    /// Call the module's definition of a runtime function `callee_name` lowers to, if any (see
+    /// `runtime_callees`), and CBMC's `builtin` model otherwise.
+    fn lower_runtime_call(
+        &mut self,
+        callee_name: &str,
+        builtin: BuiltinFn,
+        args: &[Expr],
+        instruction: InstructionValue<'ctx>,
+        body: &mut Vec<Stmt>,
+    ) -> Result<()> {
+        let loc = self.instruction_location(instruction);
+        let Some(&target) = super::runtime_callees(callee_name)
+            .iter()
+            .find(|name| self.module_defines(name))
+        else {
+            return self.lower_builtin_call(builtin, args, instruction, body);
+        };
+        if target == self.function_name {
+            // The compiler may lower a `memcpy` loop to `llvm.memcpy`; calling back would recurse.
+            return Err(self
+                .unsupported_intrinsic(callee_name, format!("call inside `{target}` would recurse"))
+                .with_location(loc)
+                .into());
+        }
+        if self.replacement_symbol(target).is_some() || self.contracts.function(target).is_some() {
+            // Contracts and models apply at direct call sites only.
+            return Err(self
+                .unsupported_intrinsic(callee_name, format!("`{target}` has a contract"))
+                .with_location(loc)
+                .into());
+        }
+        let function = self.function_expr(target, loc)?;
+        // The definition matches the model's C signature, e.g. `memset`'s `int` fill value where
+        // the intrinsic passes an `i8`.
+        let params = function.typ().parameters().into_iter().flatten();
+        let args = (args.iter().zip(params))
+            .map(|(arg, param)| arg.clone().cast_to(param.typ().clone()))
+            .collect();
+        self.emit_call_result(instruction, function, args, body, loc)
+    }
+
+    /// Whether the module defines `name`, which then replaces CBMC's model of it.
+    fn module_defines(&self, name: &str) -> bool {
+        let Ok(name) = std::ffi::CString::new(name) else {
+            return false;
+        };
+        unsafe {
+            let module = LLVMGetGlobalParent(self.function.as_value_ref());
+            let function = LLVMGetNamedFunction(module, name.as_ptr());
+            !function.is_null() && LLVMCountBasicBlocks(function) != 0
+        }
+    }
+
+    /// Fail closed on CBMC's `builtin` model when the module defines it: the call must run the
+    /// definition, but the builtin's hardcoded C signature need not match the intrinsic's.
+    fn reject_defined_builtin(&self, builtin: BuiltinFn, loc: Location) -> Result<()> {
+        let name = builtin.to_string();
+        if !self.module_defines(&name) {
+            return Ok(());
+        }
+        Err(self
+            .unsupported_intrinsic(
+                &name,
+                format!("lowering to `{name}` would bypass its definition"),
+            )
+            .with_location(loc)
+            .into())
+    }
+
     fn lower_builtin_call(
         &mut self,
         builtin: BuiltinFn,
@@ -3495,6 +3582,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         body: &mut Vec<Stmt>,
     ) -> Result<()> {
         let loc = self.instruction_location(instruction);
+        self.reject_defined_builtin(builtin, loc)?;
         // CBMC may later replace builtin callees with library bodies; attach the call-site
         // location to the callee expression itself so that rewrite path never sees a nil source
         // location on the symbol expression being replaced.
@@ -5531,7 +5619,7 @@ fn failure_hook(name: &str) -> Option<(&'static str, &'static str)> {
         // `-fsanitize-trap`: the check kind operand is ignored; the location identifies it.
         "llvm.ubsantrap" => Some(("trap", "llvm.ubsantrap")),
         // glibc/musl `<assert.h>`. CBMC special-cases calls to it by name and requires a
-        // string literal argument, so the call must never be emitted as-is.
+        // string literal argument, so a call to an undefined one must never be emitted as-is.
         "__assert_fail" => Some(("assertion", "C assert failure")),
         _ if is_rust_panic_symbol(name) => Some(("panic", "Rust panic")),
         _ => None,
