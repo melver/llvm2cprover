@@ -52,7 +52,7 @@ use super::analysis;
 use super::fp_dispatch::FpDispatch;
 use super::globals::GlobalLowerer;
 use super::report::ReportCollector;
-use super::types::TypeLowerer;
+use super::types::{MemoryUse, TypeLowerer};
 use super::{Diagnostic, EH_ACTIVE_SYMBOL, EH_PTR_SYMBOL, EH_SELECTOR_SYMBOL, UnsupportedFeature};
 use crate::contracts::inject::ReplacementMap;
 use crate::contracts::{ContractMap, FunctionContract, InlineAsmSite};
@@ -1125,15 +1125,20 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             UnsupportedFeature::Instruction,
             "malformed alloca element count",
         )?;
-        let mut allocated = self
-            .types
-            .lower_basic(instruction.get_allocated_type().map_err(|_| {
-                Diagnostic::unsupported_feature(
-                    UnsupportedFeature::Instruction,
-                    format!("malformed alloca in {}", self.function_name),
-                )
-                .with_symbol(self.function_name.clone())
-            })?)?;
+        let allocated_llvm = instruction.get_allocated_type().map_err(|_| {
+            Diagnostic::unsupported_feature(
+                UnsupportedFeature::Instruction,
+                format!("malformed alloca in {}", self.function_name),
+            )
+            .with_symbol(self.function_name.clone())
+        })?;
+        let usage = match count_value {
+            BasicValueEnum::IntValue(count) if count.get_zero_extended_constant() == Some(1) => {
+                MemoryUse::Object
+            }
+            _ => MemoryUse::Stride,
+        };
+        let mut allocated = self.types.lower_memory(allocated_llvm, usage)?;
         self.insert_pending_aggregate_symbols();
         let result_type = self.types.lower_instruction_result(instruction)?;
         let ptr = match count_value {
@@ -1252,6 +1257,8 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
     ) -> Result<()> {
         let loc = self.instruction_location(instruction);
         let result = self.declare_instruction_result(instruction)?;
+        self.types
+            .check_memory_layout(instruction.get_type(), MemoryUse::Access)?;
         let ptr = self.lower_operand(instruction, 0)?;
         if let Some(slot) = self.direct_load_pointee(&ptr, result.typ()) {
             body.push(Stmt::assign(
@@ -1283,7 +1290,9 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         )?;
         let value = self.lower_value(stored)?;
         let ptr = self.lower_operand(instruction, 1)?;
-        let stored_type = self.types.lower_basic(stored.get_type())?;
+        let stored_type = self
+            .types
+            .lower_memory(stored.get_type(), MemoryUse::Access)?;
         self.insert_pending_aggregate_symbols();
         if let Some(slot) = self.direct_store_slot(&ptr, &stored_type) {
             body.push(Stmt::assign(slot, value.cast_to(stored_type), loc));
@@ -1314,15 +1323,14 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             .into());
         }
         let base = self.lower_operand(instruction, 0)?;
-        let source_type =
-            self.types
-                .lower_basic(instruction.get_gep_source_element_type().map_err(|_| {
-                    Diagnostic::unsupported_feature(
-                        UnsupportedFeature::Instruction,
-                        format!("malformed getelementptr in {}", self.function_name),
-                    )
-                    .with_symbol(self.function_name.clone())
-                })?)?;
+        let source = instruction.get_gep_source_element_type().map_err(|_| {
+            Diagnostic::unsupported_feature(
+                UnsupportedFeature::Instruction,
+                format!("malformed getelementptr in {}", self.function_name),
+            )
+            .with_symbol(self.function_name.clone())
+        })?;
+        let source_type = self.types.lower_memory(source, MemoryUse::Stride)?;
         self.insert_pending_aggregate_symbols();
 
         let ptr = self.compute_gep_address(instruction, base, source_type)?;
@@ -4259,6 +4267,8 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
     ) -> Result<()> {
         let loc = self.instruction_location(instruction);
         let result = self.declare_instruction_result(instruction)?;
+        self.types
+            .check_memory_layout(instruction.get_type(), MemoryUse::Access)?;
         let ptr = self.lower_operand(instruction, 0)?;
         let value = self.lower_operand(instruction, 1)?;
         let elem_type = result.typ().clone();
@@ -4346,6 +4356,9 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         );
 
         let ptr = self.lower_operand(instruction, 0)?;
+        let compared = unsafe { LLVMTypeOf(LLVMGetOperand(instruction.as_value_ref(), 1)) };
+        self.types
+            .check_memory_layout(unsafe { AnyTypeEnum::new(compared) }, MemoryUse::Access)?;
         let cmp = self
             .lower_operand(instruction, 1)?
             .cast_to(value_type.clone());

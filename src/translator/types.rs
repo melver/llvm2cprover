@@ -14,7 +14,7 @@
 //! must be inserted into the symbol table before later expressions can refer to
 //! them.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use cprover_bindings::goto_program::{DatatypeComponent, Symbol, Type};
 use inkwell::attributes::{Attribute, AttributeLoc};
@@ -23,6 +23,17 @@ use inkwell::types::{AnyType, AnyTypeEnum, AsTypeRef, BasicTypeEnum, FunctionTyp
 use inkwell::values::{AsValueRef, BasicValueEnum, FunctionValue, InstructionValue};
 
 use super::Diagnostic;
+
+/// How a memory site depends on a type's LLVM layout.
+#[derive(Debug, Clone, Copy)]
+pub enum MemoryUse {
+    /// A load, store, or atomic, which touches the type's store size.
+    Access,
+    /// One allocated object, which LLVM sizes by the type's alloc size.
+    Object,
+    /// Consecutive elements, which LLVM steps by the type's alloc size.
+    Stride,
+}
 
 #[derive(Debug, Clone)]
 enum PointerHint {
@@ -42,6 +53,8 @@ pub struct TypeLowerer {
     named_structs: BTreeSet<String>,
     /// Tags of structs lowered from packed LLVM structs, whose members may be unaligned.
     packed_structs: BTreeSet<String>,
+    /// LLVM structs whose lowered fields do not fit LLVM's field offsets and size.
+    misaligned_structs: HashSet<usize>,
     anonymous_structs: HashMap<usize, String>,
     next_anonymous_struct: usize,
     pointer_hints: HashMap<usize, PointerHint>,
@@ -75,7 +88,7 @@ impl TypeLowerer {
     ) -> std::result::Result<Type, Diagnostic> {
         match typ {
             AnyTypeEnum::ArrayType(typ) => Ok(self
-                .lower_basic(typ.get_element_type())?
+                .lower_memory(typ.get_element_type(), MemoryUse::Stride)?
                 .array_of(typ.len())),
             AnyTypeEnum::FloatType(typ) => self.lower_float(typ.get_bit_width()),
             AnyTypeEnum::FunctionType(typ) => self.lower_function(typ),
@@ -148,8 +161,53 @@ impl TypeLowerer {
         function
             .get_enum_attribute(AttributeLoc::Param(index), kind)
             .filter(|attr| attr.is_type())
-            .map(|attr| self.lower_any(attr.get_type_value()))
+            .map(|attr| self.lower_memory(attr.get_type_value(), MemoryUse::Object))
             .transpose()
+    }
+
+    /// Lower a type that lives in memory, failing closed where LLVM lays it out differently.
+    pub fn lower_memory<'ctx>(
+        &mut self,
+        typ: impl AnyType<'ctx>,
+        usage: MemoryUse,
+    ) -> std::result::Result<Type, Diagnostic> {
+        let typ = typ.as_any_type_enum();
+        let lowered = self.lower_any(typ)?;
+        self.check_memory_layout(typ, usage)?;
+        Ok(lowered)
+    }
+
+    /// Fail closed when `typ`, already lowered, does not span the bytes LLVM gives it for `usage`.
+    ///
+    /// `<N x i1>` lowers to N `c_bool` bytes where LLVM packs N bits, so it and any struct
+    /// holding it are rejected; `iN` lowers to N bits where LLVM pads it to its alloc size, so it
+    /// is rejected as a stride. A single object may be smaller than LLVM's: that only turns an
+    /// access to LLVM's trailing padding into a false alarm.
+    pub fn check_memory_layout(
+        &self,
+        typ: AnyTypeEnum<'_>,
+        usage: MemoryUse,
+    ) -> std::result::Result<(), Diagnostic> {
+        let (Some(td), Ok(basic)) = (&self.target_data, BasicTypeEnum::try_from(typ)) else {
+            return Ok(());
+        };
+        let lowered = Self::lowered_bit_size(td, basic);
+        let fits = !matches!(basic, BasicTypeEnum::StructType(s)
+            if self.misaligned_structs.contains(&(s.as_type_ref() as usize)))
+            && match usage {
+                // CBMC accesses a scalar such as `i2` in whole bytes, as LLVM does.
+                MemoryUse::Access => lowered.div_ceil(8) == td.get_store_size(&typ),
+                MemoryUse::Object => lowered <= td.get_abi_size(&typ) * 8,
+                MemoryUse::Stride => lowered == td.get_abi_size(&typ) * 8,
+            };
+        if fits {
+            Ok(())
+        } else {
+            Err(Diagnostic::unsupported_type(format!(
+                "unsupported memory type {}: LLVM lays it out differently",
+                typ.print_to_string()
+            )))
+        }
     }
 
     /// Lower a function return type, using recovered pointee information for opaque pointers.
@@ -287,6 +345,7 @@ impl TypeLowerer {
         let nfields = field_types.len();
         let mut components: Vec<DatatypeComponent> = Vec::new();
         let mut pad_counter: usize = 0;
+        let mut misaligned = false;
 
         if let Some(td) = &self.target_data {
             // Track the cursor in bits and advance by the lowered GOTO field's
@@ -299,6 +358,12 @@ impl TypeLowerer {
                 let field_offset_bits = td
                     .offset_of_element(&typ, i as u32)
                     .map_or(cursor_bits, |off| off * 8);
+                // A lowered field larger than its LLVM slot cannot match LLVM's layout. The
+                // struct is still fine as an SSA value, so only memory uses reject it.
+                misaligned |= field_offset_bits < cursor_bits
+                    || self
+                        .check_memory_layout(field_types[i].as_any_type_enum(), MemoryUse::Object)
+                        .is_err();
                 // Insert padding between cursor and this field's actual start.
                 if field_offset_bits > cursor_bits {
                     components.push(DatatypeComponent::padding(
@@ -315,6 +380,7 @@ impl TypeLowerer {
             }
             // Trailing padding to reach the struct's total ABI size.
             let struct_bits = td.get_abi_size(&typ) * 8;
+            misaligned |= struct_bits < cursor_bits;
             if struct_bits > cursor_bits {
                 components.push(DatatypeComponent::padding(
                     format!("$pad{pad_counter}"),
@@ -332,6 +398,9 @@ impl TypeLowerer {
                     DatatypeComponent::field(format!("field{index}"), goto_type)
                 })
                 .collect();
+        }
+        if misaligned {
+            self.misaligned_structs.insert(typ.as_type_ref() as usize);
         }
 
         let tag = match typ.get_name().and_then(|name| name.to_str().ok()) {

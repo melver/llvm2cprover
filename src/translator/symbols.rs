@@ -35,7 +35,7 @@ use super::analysis;
 use super::globals::GlobalLowerer;
 use super::instructions::InstructionLowerer;
 use super::report::ReportCollector;
-use super::types::TypeLowerer;
+use super::types::{MemoryUse, TypeLowerer};
 use super::{Diagnostic, EH_ACTIVE_SYMBOL, EH_PTR_SYMBOL, EH_SELECTOR_SYMBOL, UnsupportedFeature};
 
 /// Builds an initial GOTO symbol table from parsed LLVM declarations.
@@ -124,7 +124,7 @@ impl SymbolBuilder {
                 Some(slots) => Type::void_pointer().array_of(slots),
                 None => self
                     .lowerer
-                    .lower_any(global.get_value_type())
+                    .lower_memory(global.get_value_type(), MemoryUse::Object)
                     .map_err(|diag| diag.with_symbol(name.clone()))?,
             };
             self.insert_pending_aggregate_symbols(&mut symbols);

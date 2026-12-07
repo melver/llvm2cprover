@@ -242,6 +242,12 @@ construct. In particular:
   by code, other suffixes, `.ctors`/`.dtors`, `.init`/`.fini`, and Mach-O and
   COFF initializer sections also fail closed
 - unsupported LLVM intrinsics fail closed; a manifest `model` can stand in
+- memory types that lower to a different size than LLVM gives them fail
+  closed: `<N x i1>` (one byte per lane instead of one bit) in memory, alone or
+  in a struct, and odd-width integers such as `i24` as array elements, counted
+  or dynamic `alloca`s, or `getelementptr` source types (packed instead of
+  LLVM's padded stride); a single such object may be smaller than LLVM's, so an
+  access to its padding is a false alarm
 - an untracked `stackrestore` fails closed, as does a dynamic `alloca` in a
   loop that no `stacksave` before it in its block restores on every iteration
 - non-assembly `callbr`, unwind-capable inline assembly, and overlapping
