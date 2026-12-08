@@ -96,10 +96,10 @@ llvm2cprover --rename-prefix old_ old.bc -o old.goto
 cbmc old.goto --function old_main
 ```
 
-External declarations, LLVM intrinsics, `__CPROVER_*` builtins, and
-llvm2cprover runtime symbols remain shared. Renamed definitions of C runtime
-functions stay ordinary functions, so intrinsics such as `llvm.memcpy` no
-longer call them (see [Semantics](#semantics)). Contract manifests keep naming
+External declarations, LLVM intrinsics, `__CPROVER_*` builtins, llvm2cprover
+runtime symbols, and struct type tags remain shared. Renamed definitions of C
+runtime functions stay ordinary functions, so intrinsics such as `llvm.memcpy`
+no longer call them (see [Semantics](#semantics)). Contract manifests keep naming
 the original LLVM symbols, so one manifest serves every variant; `--entry`,
 `--replace-with-contract` and `--enforce-contract` name the prefixed symbols.
 A manifest name that is not an original symbol is used as written, so a
@@ -205,6 +205,8 @@ Undefined behavior follows LLVM's split:
   `poison` global initializers lower to zero, matching LLVM codegen. A
   violated `nsw`, `nuw`, `exact`, `disjoint`, `nneg`, or `samesign` flag
   makes the result `poison`. `icmp samesign` on pointers fails closed.
+- Attributes and metadata (`noalias`, `nonnull`, `align`, `!range`, ...) are
+  ignored, so the undefined behavior or `poison` they imply goes unreported.
 
 Atomic accesses ignore their memory ordering, and `fence` lowers to a no-op.
 That is exact under CBMC's default sequentially consistent memory model and
@@ -313,6 +315,11 @@ Replacement is a caller-side abstraction. Enforcement is a separate proof
 obligation that checks the abstraction against the preserved implementation. A
 trusted `model` is not discharged by either mechanism.
 
+Ordinary instrumentation assumes `requires`, so a violating call ends the
+caller's path silently, and instruments direct calls only, so an indirect call
+runs the target without `requires` and `ensures`. Replacement checks callers;
+replacement, enforcement, and `--fp-groups` reject indirectly called targets.
+
 ### Complete example
 
 The following contract says that `increment` writes only `counter`, increments
@@ -401,7 +408,9 @@ including through local spill slots, `select`, `phi`, or `inttoptr`.
 
 LLVM uses opaque pointers, so an assigns helper's IR must retain enough
 information to recover the pointee type. In C, `return p + 0` retains the
-element type where a direct `return p` may not.
+element type where a direct `return p` may not. The frame is exactly `*ret` at
+that type, so a `uint8_t *` covers one byte; return `&p->bytes + 0` to cover
+the whole array.
 
 For an external declaration that is not selected for replacement, a nonempty
 `assigns` frame also generates a stub body that havocs the declared objects, so
