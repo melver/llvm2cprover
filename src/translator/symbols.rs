@@ -157,8 +157,10 @@ impl SymbolBuilder {
 
         for function in module.get_functions() {
             let name = function.get_name().to_string_lossy().into_owned();
-            // A modeled intrinsic keeps its declaration so its model's signature is validated.
-            if name.starts_with("llvm.") && contracts.function(&name).is_none() {
+            let defined = function.count_basic_blocks() != 0;
+            // A modeled intrinsic keeps its declaration so its model's signature is validated. A
+            // definition goes on to fail closed as a reserved name.
+            if name.starts_with("llvm.") && !defined && contracts.function(&name).is_none() {
                 continue;
             }
             if cone
@@ -168,7 +170,6 @@ impl SymbolBuilder {
                 continue;
             }
             check_extern_weak(&name, function.get_linkage(), unsound, report)?;
-            let defined = function.count_basic_blocks() != 0;
             if defined
                 && super::is_reserved(&name)
                 && name != super::structors::GLOBAL_CTORS

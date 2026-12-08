@@ -1241,3 +1241,20 @@ fn entry_cone_skips_undefined_mm_io_hook() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn rejects_defined_llvm_namespace_function() {
+    // A definition in the `llvm.` namespace fails closed instead of panicking.
+    let input = input_file(concat!(
+        "define void @llvm.custom() {\n  ret void\n}\n",
+        "define i32 @main() {\n  call void @llvm.custom()\n  ret i32 0\n}\n",
+    ));
+    let output = Command::new(env!("CARGO_BIN_EXE_llvm2cprover"))
+        .args(["-o", "/dev/null"])
+        .arg(&input)
+        .output()
+        .expect("failed to run llvm2cprover");
+    let _ = fs::remove_file(&input);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("reserved"));
+}
