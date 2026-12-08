@@ -5052,7 +5052,8 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
     }
 
     /// After a call that may unwind, an exception it raised keeps unwinding: the caller returns,
-    /// or, if the caller is `nounwind` (where LLVM makes unwinding undefined), fails.
+    /// or, if the call site or the caller is `nounwind` (where LLVM makes unwinding undefined),
+    /// fails. A `nounwind` callee fails inside itself instead.
     fn propagate_exception(
         &mut self,
         instruction: InstructionValue<'ctx>,
@@ -5061,15 +5062,23 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         loc: Location,
     ) -> Result<()> {
         let nounwind = Attribute::get_named_enum_kind_id("nounwind");
-        if call
+        let site_nounwind = call
             .get_enum_attribute(AttributeLoc::Function, nounwind)
-            .is_some()
-            || super::direct_callee(instruction).is_some_and(is_nounwind)
-            || (!self.may_raise && is_nounwind(self.function))
+            .is_some();
+        if super::direct_callee(instruction).is_some_and(is_nounwind)
+            || (!self.may_raise && (site_nounwind || is_nounwind(self.function)))
         {
             return Ok(());
         }
-        let unwind = self.unwind_out_of_function(loc)?;
+        let unwind = if site_nounwind {
+            let message = format!(
+                "exception unwinds through a nounwind call in {}",
+                self.function_name
+            );
+            unwind_undefined(&message, loc)
+        } else {
+            self.unwind_out_of_function(loc)?
+        };
         let active = self.eh_active_expr(loc)?.cast_to(Type::bool());
         body.push(Stmt::if_then_else(active, unwind, None, loc));
         Ok(())
@@ -5082,13 +5091,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             return self.exceptional_return(loc);
         }
         let message = format!("exception unwinds out of nounwind {}", self.function_name);
-        Ok(Stmt::block(
-            vec![
-                Stmt::assert_false("unwind", &message, loc),
-                Stmt::assume(Expr::bool_false(), loc),
-            ],
-            loc,
-        ))
+        Ok(unwind_undefined(&message, loc))
     }
 
     fn exceptional_return(&mut self, loc: Location) -> Result<Stmt> {
@@ -5900,6 +5903,17 @@ const UNLOWERED_EXPRESSION_BUILTINS: &[&str] = &[
     // Other.
     "enum_is_in_range", "equal", "typed_target",
 ];
+
+/// Unwinding where LLVM makes it undefined: fail, and end the path.
+fn unwind_undefined(message: &str, loc: Location) -> Stmt {
+    Stmt::block(
+        vec![
+            Stmt::assert_false("unwind", message, loc),
+            Stmt::assume(Expr::bool_false(), loc),
+        ],
+        loc,
+    )
+}
 
 fn is_nounwind(function: FunctionValue<'_>) -> bool {
     let nounwind = Attribute::get_named_enum_kind_id("nounwind");
