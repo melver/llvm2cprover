@@ -205,6 +205,13 @@ Undefined behavior follows LLVM's split:
   `poison` global initializers lower to zero, matching LLVM codegen. A
   violated `nsw`, `nuw`, `exact`, `disjoint`, `nneg`, or `samesign` flag
   makes the result `poison`. `icmp samesign` on pointers fails closed.
+  `--strict=poison-flags` instead computes the plain result and asserts
+  `exact`, `disjoint`, `nneg`, `trunc nuw`/`nsw`, and `samesign` (property
+  class `poison`), leaving `nsw`/`nuw` on `add`, `sub`, `mul`, and `shl` as
+  `poison`. That is stricter than LLVM, where a violated flag is undefined
+  behavior only once its `poison` is used (a speculated instruction discarded
+  by a `select` is defined), but it avoids free nondet values that can slow
+  down the solver, e.g. as memory indices.
 - Attributes and metadata (`noalias`, `nonnull`, `align`, `!range`, ...) are
   ignored, so the undefined behavior or `poison` they imply goes unreported.
 
@@ -295,6 +302,11 @@ module-level inline assembly; `--unsound=global-dtors` ignores
 and verifies the IEEE result. Bare `--unsound` enables all available
 approximations and prints a warning; automation should use explicit selectors.
 Every approximation actually taken is included in `--report` output.
+
+Stricter-than-LLVM checks are opt-in by feature as well; they may raise false
+alarms but never hide undefined behavior, so `--report` does not list them.
+`--strict=poison-flags` asserts `exact`, `disjoint`, `nneg`, `trunc nuw`/`nsw`,
+and `samesign` instead of producing `poison` (see [Semantics](#semantics)).
 
 ## Contracts
 

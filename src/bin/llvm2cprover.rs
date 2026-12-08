@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, ValueEnum};
 use llvm2cprover::{
-    Config, InputFormat, JsonDiagnostic, MachineModel, TranslationInput, UnsoundFeature,
-    UnsoundOptions, emit_asm_manifest, translate,
+    Config, InputFormat, JsonDiagnostic, MachineModel, StrictFeature, TranslationInput,
+    UnsoundFeature, UnsoundOptions, emit_asm_manifest, translate,
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -53,6 +53,11 @@ enum CliUnsoundFeature {
     FastMath,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum CliStrictFeature {
+    PoisonFlags,
+}
+
 impl From<CliMachineModel> for MachineModel {
     fn from(value: CliMachineModel) -> Self {
         match value {
@@ -88,6 +93,7 @@ struct Cli {
             "rename_prefix",
             "machine_model",
             "unsound",
+            "strict",
             "report",
             "pre_passes"
         ]
@@ -129,6 +135,7 @@ struct Cli {
             "replace_with_contract",
             "enforce_contract",
             "unsound",
+            "strict",
             "report",
             "emit_asm_manifest"
         ]
@@ -161,6 +168,10 @@ struct Cli {
         require_equals = true
     )]
     unsound: Vec<CliUnsoundFeature>,
+
+    /// Enable selected checks stricter than LLVM semantics, which may raise false alarms.
+    #[arg(long, value_enum, value_delimiter = ',')]
+    strict: Vec<CliStrictFeature>,
 
     /// Write a JSON assumption and stub inventory after successful translation.
     #[arg(long)]
@@ -226,6 +237,13 @@ fn main() -> std::process::ExitCode {
         machine_model: cli.machine_model.into(),
         input_format: cli.input_format.into(),
         unsound,
+        strict: cli
+            .strict
+            .into_iter()
+            .map(|feature| match feature {
+                CliStrictFeature::PoisonFlags => StrictFeature::PoisonFlags,
+            })
+            .collect(),
         report: cli.report,
         fp_groups: cli.fp_groups,
         goto_convert: cli.goto_convert,

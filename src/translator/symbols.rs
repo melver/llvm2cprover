@@ -29,7 +29,7 @@ use inkwell::values::{
 
 use crate::contracts::{ContractMap, InlineAsmSite};
 use crate::util;
-use crate::{UnsoundFeature, UnsoundOptions};
+use crate::{StrictFeature, UnsoundFeature, UnsoundOptions};
 
 use super::analysis;
 use super::globals::GlobalLowerer;
@@ -73,6 +73,7 @@ impl SymbolBuilder {
             &replacements,
             &enforcements,
             unsound,
+            &BTreeSet::new(),
             None,
             &mut ReportCollector::default(),
         )
@@ -88,6 +89,7 @@ impl SymbolBuilder {
         replacements: &BTreeSet<String>,
         enforcements: &BTreeSet<String>,
         unsound: &UnsoundOptions,
+        strict: &BTreeSet<StrictFeature>,
         fp_dispatch: Option<&super::fp_dispatch::FpDispatch>,
         report: &mut ReportCollector,
     ) -> Result<SymbolTable> {
@@ -281,6 +283,7 @@ impl SymbolBuilder {
             contracts,
             &replacement_map,
             unsound,
+            strict,
             fp_dispatch,
             report,
             may_raise,
@@ -1552,6 +1555,7 @@ mod tests {
             &empty,
             &empty,
             &UnsoundOptions::default(),
+            &BTreeSet::new(),
             None,
             &mut ReportCollector::default(),
         )

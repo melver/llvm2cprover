@@ -366,6 +366,7 @@ impl Translator {
             &self.config.replace_with_contract,
             &self.config.enforce_contract,
             &self.config.unsound,
+            &self.config.strict,
             fp_dispatch.as_ref(),
             &mut report,
         )?;

@@ -95,6 +95,19 @@ impl UnsoundFeature {
     }
 }
 
+/// An explicitly selectable behavior stricter than LLVM semantics: it may report undefined
+/// behavior that LLVM would not exhibit, but never hides any.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum StrictFeature {
+    /// Assert the `exact`, `disjoint`, `nneg`, `trunc nuw`/`nsw`, and `samesign` flags rather
+    /// than turning a violating result into `poison`. Violating a flag is undefined behavior
+    /// only if the `poison` is used, so this rejects, e.g., a speculated flagged instruction
+    /// whose result is discarded; in exchange, verification avoids the free nondet values
+    /// `poison` introduces. `nsw`/`nuw` on `add`, `sub`, `mul`, and `shl` stay `poison`: `-O2`
+    /// routinely speculates them, and they overlap with C signed-overflow checks.
+    PoisonFlags,
+}
+
 impl MachineModel {
     /// Stable command-line and report name for this model.
     pub fn as_str(self) -> &'static str {
@@ -180,6 +193,8 @@ pub struct Config {
     /// Constructs whose effects cannot be bounded, such as unmatched target inline assembly,
     /// still fail closed.
     pub unsound: UnsoundOptions,
+    /// Explicitly enabled behaviors stricter than LLVM semantics.
+    pub strict: BTreeSet<StrictFeature>,
     /// Optional path for a deterministic JSON assumption and stub inventory.
     pub report: Option<PathBuf>,
     /// Optional TOML file of function groups (`[groups] name = ["fn", ...]`) for indirect calls.

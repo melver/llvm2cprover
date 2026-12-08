@@ -1212,3 +1212,80 @@ fn rejects_invalid_arity_and_operand_types_in_cprover_and_assume_builtins() {
         );
     }
 }
+
+#[test]
+fn strict_poison_flags_assert_each_flag_and_lane() {
+    let context = Context::create();
+    let module = parse_module(
+        &context,
+        br#"
+        define i1 @f(i32 %a, i32 %b, i8 %c, <2 x i32> %v, <2 x i32> %w, <2 x i16> %t) {
+        entry:
+          %udiv = udiv exact i32 %a, %b
+          %sdiv = sdiv exact i32 %a, %b
+          %lshr = lshr exact i32 %a, %b
+          %ashr = ashr exact i32 %a, %b
+          %or = or disjoint i32 %a, %b
+          %zext = zext nneg i8 %c to i32
+          %uitofp = uitofp nneg i8 %c to float
+          %trunc = trunc nuw nsw i32 %a to i8
+          %add = add nsw nuw i32 %a, %b
+          %vudiv = udiv exact <2 x i32> %v, %w
+          %vsdiv = sdiv exact <2 x i32> %v, %w
+          %vlshr = lshr exact <2 x i32> %v, %w
+          %vashr = ashr exact <2 x i32> %v, %w
+          %vor = or disjoint <2 x i32> %v, %w
+          %vzext = zext nneg <2 x i16> %t to <2 x i32>
+          %vuitofp = uitofp nneg <2 x i16> %t to <2 x float>
+          %vtrunc = trunc nuw nsw <2 x i32> %v to <2 x i16>
+          %vss = icmp samesign ult <2 x i32> %v, %w
+          %ss = icmp samesign slt i32 %a, %b
+          br i1 %ss, label %yes, label %no
+        yes:
+          ret i1 true
+        no:
+          ret i1 false
+        }
+    "#,
+    );
+    let empty = std::collections::BTreeSet::new();
+    let symbols = SymbolBuilder::default()
+        .build_reporting(
+            &module,
+            crate::util::resolve_machine_model(&module, crate::MachineModel::Auto)
+                .expect("failed to resolve machine model"),
+            &crate::contracts::ContractMap::default(),
+            None,
+            &empty,
+            &empty,
+            &crate::UnsoundOptions::default(),
+            &[crate::StrictFeature::PoisonFlags].into(),
+            None,
+            &mut crate::translator::report::ReportCollector::default(),
+        )
+        .expect("strict poison flags should lower");
+
+    // Every flag is asserted once for the scalar and once per vector lane; `add nsw nuw` keeps
+    // its poison model. Each assertion repeats its message and property class in its location.
+    let debug = stmt_debug(&symbols, "f");
+    for message in [
+        "udiv exact with a remainder",
+        "sdiv exact with a remainder",
+        "lshr exact shifting out a set bit",
+        "ashr exact shifting out a set bit",
+        "or disjoint with a common set bit",
+        "zext nneg of a negative value",
+        "uitofp nneg of a negative value",
+        "trunc nuw changing the value",
+        "trunc nsw changing the value",
+        "icmp samesign of operands with different signs",
+    ] {
+        assert_eq!(
+            debug.matches(&format!("{message:?}")).count(),
+            2 * 3,
+            "{message}"
+        );
+    }
+    assert_eq!(debug.matches("property_class: \"poison\"").count(), 2 * 30);
+    assert_eq!(debug.matches("Assert {").count(), 30);
+}

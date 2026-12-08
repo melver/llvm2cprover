@@ -18,7 +18,7 @@
 //! diagnostics specific and avoids a second feature-classification pass.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
 use cprover_bindings::InternedString;
@@ -58,7 +58,7 @@ use super::{Diagnostic, EH_ACTIVE_SYMBOL, EH_PTR_SYMBOL, EH_SELECTOR_SYMBOL, Uns
 use crate::contracts::inject::ReplacementMap;
 use crate::contracts::{ContractMap, FunctionContract, InlineAsmSite};
 use crate::util;
-use crate::{UnsoundFeature, UnsoundOptions};
+use crate::{StrictFeature, UnsoundFeature, UnsoundOptions};
 
 /// Lowers supported LLVM function bodies into GOTO statements.
 ///
@@ -69,6 +69,7 @@ pub struct InstructionLowerer<'a> {
     contracts: &'a ContractMap,
     replacements: &'a ReplacementMap,
     unsound: &'a UnsoundOptions,
+    strict: &'a BTreeSet<StrictFeature>,
     fp_dispatch: Option<&'a FpDispatch>,
     report: &'a mut ReportCollector,
     /// Whether the module has an EH construct that can raise an exception.
@@ -81,6 +82,7 @@ impl<'a> InstructionLowerer<'a> {
         contracts: &'a ContractMap,
         replacements: &'a ReplacementMap,
         unsound: &'a UnsoundOptions,
+        strict: &'a BTreeSet<StrictFeature>,
         fp_dispatch: Option<&'a FpDispatch>,
         report: &'a mut ReportCollector,
         may_raise: bool,
@@ -89,6 +91,7 @@ impl<'a> InstructionLowerer<'a> {
             contracts,
             replacements,
             unsound,
+            strict,
             fp_dispatch,
             report,
             may_raise,
@@ -111,6 +114,7 @@ impl<'a> InstructionLowerer<'a> {
             self.contracts,
             self.replacements,
             self.unsound,
+            self.strict,
             self.fp_dispatch,
             self.report,
             self.may_raise,
@@ -129,6 +133,7 @@ struct FunctionLowerer<'a, 'ctx, 'c> {
     contracts: &'c ContractMap,
     replacements: &'c ReplacementMap,
     unsound: &'c UnsoundOptions,
+    strict: &'c BTreeSet<StrictFeature>,
     fp_dispatch: Option<&'c FpDispatch>,
     report: &'c mut ReportCollector,
     may_raise: bool,
@@ -142,6 +147,9 @@ struct FunctionLowerer<'a, 'ctx, 'c> {
     /// Fresh `poison` locals handed out by [`Self::poison`], declared before the instruction
     /// whose lowering uses them.
     poison: RefCell<Vec<(String, Type)>>,
+    /// Assertions that poison-generating flags hold under `--strict=poison-flags`, emitted after
+    /// the instruction whose lowering checks them.
+    poison_flags: RefCell<Vec<(Expr, &'static str)>>,
     /// Number of `poison` locals created in this function, for unique names.
     poison_count: Cell<usize>,
     /// The object of each `alloca` lowered so far, for `stackrestore` to kill and
@@ -160,6 +168,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         contracts: &'c ContractMap,
         replacements: &'c ReplacementMap,
         unsound: &'c UnsoundOptions,
+        strict: &'c BTreeSet<StrictFeature>,
         fp_dispatch: Option<&'c FpDispatch>,
         report: &'c mut ReportCollector,
         may_raise: bool,
@@ -177,6 +186,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             contracts,
             replacements,
             unsound,
+            strict,
             fp_dispatch,
             report,
             may_raise,
@@ -187,6 +197,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             prologue: Vec::new(),
             next_tmp: 0,
             poison: RefCell::new(Vec::new()),
+            poison_flags: RefCell::new(Vec::new()),
             poison_count: Cell::new(0),
             alloca_slots: HashMap::new(),
             loop_headers: HashSet::new(),
@@ -542,14 +553,20 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 // a set bit are `poison`.
                 let arith = |lhs: Expr, rhs: Expr| -> Result<Expr> {
                     let value = arith(opcode, lhs.clone(), rhs.clone())?;
-                    let lost = match opcode {
-                        InstructionOpcode::UDiv if exact => InstructionOpcode::URem,
-                        InstructionOpcode::SDiv if exact => InstructionOpcode::SRem,
-                        InstructionOpcode::Or if disjoint => InstructionOpcode::And,
+                    let (lost, message) = match opcode {
+                        InstructionOpcode::UDiv if exact => {
+                            (InstructionOpcode::URem, "udiv exact with a remainder")
+                        }
+                        InstructionOpcode::SDiv if exact => {
+                            (InstructionOpcode::SRem, "sdiv exact with a remainder")
+                        }
+                        InstructionOpcode::Or if disjoint => {
+                            (InstructionOpcode::And, "or disjoint with a common set bit")
+                        }
                         _ => return Ok(value),
                     };
                     let lost = arith(lost, lhs, rhs)?;
-                    Ok(self.poison_if(Some(lost), value))
+                    Ok(self.poison_if(self.flag_poison(Some(lost), message), value))
                 };
                 // GOTO cannot cast a vector as a whole to a 1-bit (`<N x i1>`) or signed lane
                 // type, and overflow predicates are scalar, so go lane by lane.
@@ -718,8 +735,18 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 .cast_to(int),
             _ => unreachable!("shift opcode dispatched incorrectly"),
         };
-        // The shifted-out bits are all zero iff shifting back recovers `lhs`.
-        let kept = exact.then(|| shifted.clone().shl(clamped_rhs).eq(lhs));
+        // A set bit is shifted out iff shifting back does not recover `lhs`.
+        let back = exact.then(|| shifted.clone().shl(clamped_rhs));
+        let lost = back.clone().map(|back| back.neq(lhs.clone()));
+        let message = if opcode == InstructionOpcode::LShr {
+            "lshr exact shifting out a set bit"
+        } else {
+            "ashr exact shifting out a set bit"
+        };
+        let kept = self
+            .flag_poison(lost, message)
+            .and(back)
+            .map(|back| back.eq(lhs));
         let in_range = in_range.into_iter().chain(kept).reduce(Expr::and);
         let shifted = shifted.cast_to(target.clone());
         Ok(match in_range {
@@ -947,7 +974,8 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             let signs = self
                 .signed_view(lhs.clone())?
                 .bitxor(self.signed_view(rhs.clone())?);
-            Some(signs.is_negative())
+            let message = "icmp samesign of operands with different signs";
+            self.flag_poison(Some(signs.is_negative()), message)
         } else {
             None
         };
@@ -1452,13 +1480,21 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             let back = |extend| self.scalar_cast(extend, cast.clone(), value.typ());
             let mut changed = Vec::new();
             if nneg {
-                changed.push(self.signed_view(value.clone())?.is_negative());
+                let negative = self.signed_view(value.clone())?.is_negative();
+                let message = if opcode == InstructionOpcode::ZExt {
+                    "zext nneg of a negative value"
+                } else {
+                    "uitofp nneg of a negative value"
+                };
+                changed.extend(self.flag_poison(Some(negative), message));
             }
             if nuw {
-                changed.push(back(InstructionOpcode::ZExt)?.neq(value.clone()));
+                let lost = back(InstructionOpcode::ZExt)?.neq(value.clone());
+                changed.extend(self.flag_poison(Some(lost), "trunc nuw changing the value"));
             }
             if nsw {
-                changed.push(back(InstructionOpcode::SExt)?.neq(value.clone()));
+                let lost = back(InstructionOpcode::SExt)?.neq(value.clone());
+                changed.extend(self.flag_poison(Some(lost), "trunc nsw changing the value"));
             }
             Ok(self.poison_if(changed.into_iter().reduce(Expr::or), cast))
         };
@@ -5316,8 +5352,22 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         }
     }
 
+    /// `cond`, where a violated poison-generating flag makes a result `poison` (see
+    /// [`Self::poison_if`]). Under `--strict=poison-flags`, `None` instead, and an assertion that
+    /// `cond` does not hold (see [`StrictFeature::PoisonFlags`]).
+    fn flag_poison(&self, cond: Option<Expr>, message: &'static str) -> Option<Expr> {
+        if !self.strict.contains(&StrictFeature::PoisonFlags) {
+            return cond;
+        }
+        if let Some(cond) = cond {
+            self.poison_flags.borrow_mut().push((cond.not(), message));
+        }
+        None
+    }
+
     /// Declare the locals [`Self::poison`] handed out at `body[start]`, where the lowering of the
-    /// instruction that uses them begins.
+    /// instruction that uses them begins, and append the [`Self::flag_poison`] assertions, which
+    /// read only its operands.
     fn declare_poison(&mut self, body: &mut Vec<Stmt>, start: usize, location: Location) {
         let decls = std::mem::take(self.poison.get_mut())
             .into_iter()
@@ -5333,6 +5383,12 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             });
         let decls: Vec<Stmt> = decls.collect();
         body.splice(start..start, decls);
+        let asserts = std::mem::take(self.poison_flags.get_mut());
+        body.extend(
+            asserts
+                .into_iter()
+                .map(|(cond, message)| Stmt::assert(cond, "poison", message, location)),
+        );
     }
 
     fn declare_hidden_local(&mut self, stem: &str, typ: Type, location: Location) -> Expr {
