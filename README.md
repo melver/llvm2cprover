@@ -164,8 +164,9 @@ then uses them as they are. `--esbmc` implies `--goto-convert` for
 [ESBMC](https://github.com/esbmc/esbmc) (8.x or later reads CBMC binaries). It
 rejects `--enforce-contract` (frame checking needs CBMC's DFCC pass),
 `llvm.global_ctors` and `.init_array` (ESBMC ignores CBMC constructor
-functions), and definitions of C runtime functions it models by name, such as
-`memmove` (ESBMC would replace them). Pass `--function` explicitly to ESBMC:
+functions), definitions of C runtime functions it models by name, such as
+`memmove` (ESBMC would replace them), and CBMC's MMIO hooks (ESBMC has no MMIO
+pass). Pass `--function` explicitly to ESBMC:
 
 ```sh
 llvm2cprover --esbmc example.bc -o example.goto
@@ -192,7 +193,9 @@ Other intrinsics that would lower to a defined model, such as `llvm.sqrt` with
 a defined `sqrt`, fail closed. Because CBMC models `abort()` as `assume(0)`, a
 linked libc `__assert_fail` that ends in `abort()` fails no property. Rust core
 panic entry points stay failures even when defined, and defining a name that
-starts with `llvm.`, `__CPROVER_`, or `__llvm2cprover_` fails closed.
+starts with `llvm.`, `__CPROVER_`, or `__llvm2cprover_` fails closed, except
+CBMC's MMIO models `__CPROVER_mm_io_r` and `__CPROVER_mm_io_w`, which CBMC calls
+before each dereference.
 
 Undefined behavior follows LLVM's split:
 

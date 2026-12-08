@@ -169,7 +169,11 @@ impl SymbolBuilder {
             }
             check_extern_weak(&name, function.get_linkage(), unsound, report)?;
             let defined = function.count_basic_blocks() != 0;
-            if defined && super::is_reserved(&name) && name != super::structors::GLOBAL_CTORS {
+            if defined
+                && super::is_reserved(&name)
+                && name != super::structors::GLOBAL_CTORS
+                && !super::CBMC_HOOKS.contains(&name.as_str())
+            {
                 bail!("definition of `{name}` enters a reserved runtime or intrinsic namespace");
             }
             let seeded = symbols
@@ -762,6 +766,16 @@ impl ConeOfInfluence {
         };
         for name in entry.union(enforcements) {
             builder.mark_function_reachable(name);
+        }
+        // CBMC calls these hooks itself, so no call in the module reaches them.
+        for name in super::CBMC_HOOKS {
+            if builder
+                .functions
+                .get(name)
+                .is_some_and(|function| function.count_basic_blocks() != 0)
+            {
+                builder.mark_function_reachable(name);
+            }
         }
         while !builder.body_worklist.is_empty() || !builder.global_worklist.is_empty() {
             while let Some(name) = builder.body_worklist.pop() {

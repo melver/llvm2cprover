@@ -1203,3 +1203,41 @@ fn esbmc_rejects_runtime_override() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("`memmove`"));
 }
+
+#[test]
+fn esbmc_rejects_mm_io_hook() {
+    // ESBMC has no MMIO pass, so the hook would never run.
+    let input = input_file(concat!(
+        "define i8 @__CPROVER_mm_io_r(ptr %a, i32 %s) {\n  ret i8 0\n}\n",
+        "define i32 @main() {\n  ret i32 0\n}\n",
+    ));
+    let output = Command::new(env!("CARGO_BIN_EXE_llvm2cprover"))
+        .args(["--esbmc", "-o", "/dev/null"])
+        .arg(&input)
+        .output()
+        .expect("failed to run llvm2cprover");
+    let _ = fs::remove_file(&input);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("`__CPROVER_mm_io_r`"));
+}
+
+#[test]
+fn entry_cone_skips_undefined_mm_io_hook() {
+    // Only a defined hook is kept for CBMC's MMIO pass; a stray weak declaration stays out of the
+    // cone, where it would fail closed.
+    let input = input_file(concat!(
+        "declare extern_weak i8 @__CPROVER_mm_io_r(ptr, i32)\n",
+        "define i32 @main() {\n  ret i32 0\n}\n",
+    ));
+    let output = Command::new(env!("CARGO_BIN_EXE_llvm2cprover"))
+        .args(["--entry", "main", "-o", "/dev/null"])
+        .arg(&input)
+        .output()
+        .expect("failed to run llvm2cprover");
+    let _ = fs::remove_file(&input);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

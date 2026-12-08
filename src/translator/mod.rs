@@ -82,6 +82,10 @@ pub(super) fn is_reserved(name: &str) -> bool {
         || name.starts_with("__llvm2cprover_")
 }
 
+/// Reserved names the input may define: CBMC's MMIO pass calls these models before each
+/// dereference read or write.
+pub(super) const CBMC_HOOKS: [&str; 2] = ["__CPROVER_mm_io_r", "__CPROVER_mm_io_w"];
+
 /// The C runtime functions a call to `callee` may be lowered to, in order of preference. A module
 /// definition of one runs instead of CBMC's model.
 pub(super) fn runtime_callees(callee: &str) -> &'static [&'static str] {
@@ -315,6 +319,7 @@ impl Translator {
             && let Some(name) = BuiltinFn::list_all()
                 .iter()
                 .map(ToString::to_string)
+                .chain(CBMC_HOOKS.map(String::from))
                 .find(|name| {
                     module
                         .get_function(name)
@@ -324,10 +329,11 @@ impl Translator {
                             .is_none_or(|c| c.lowered_functions.contains(name))
                 })
         {
-            // ESBMC binds its own libc models by name, silently replacing the definition.
+            // ESBMC binds its own libc models by name, silently replacing the definition, and has
+            // no MMIO pass to call CBMC's hooks.
             return Err(Diagnostic::unsupported_feature(
                 UnsupportedFeature::Instruction,
-                format!("unsupported for ESBMC: definition of `{name}`, which ESBMC models"),
+                format!("unsupported for ESBMC: definition of `{name}`, which ESBMC ignores"),
             )
             .into());
         }
