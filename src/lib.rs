@@ -71,6 +71,9 @@ pub enum UnsoundFeature {
     /// Ignore fast-math flags and verify the IEEE result, although they make some results
     /// poison (`nnan`, `ninf`) or allow results other than the IEEE one.
     FastMath,
+    /// Ignore poison-generating flags (`nsw`, `nuw`, `exact`, `disjoint`, `nneg`, `samesign`) and
+    /// use the plain result, although a violated flag makes it `poison`, which LLVM may replace.
+    PoisonFlags,
 }
 
 impl UnsoundFeature {
@@ -81,6 +84,7 @@ impl UnsoundFeature {
         Self::GlobalDtors,
         Self::ExternWeak,
         Self::FastMath,
+        Self::PoisonFlags,
     ];
 
     /// Stable command-line and report name for this approximation class.
@@ -91,6 +95,7 @@ impl UnsoundFeature {
             Self::GlobalDtors => "global-dtors",
             Self::ExternWeak => "extern-weak",
             Self::FastMath => "fast-math",
+            Self::PoisonFlags => "poison-flags",
         }
     }
 }
@@ -291,5 +296,28 @@ mod tests {
             .expect_err("--esbmc with --enforce-contract")
             .to_string();
         assert!(error.contains("--esbmc"), "{error}");
+    }
+
+    #[test]
+    fn strict_poison_flags_rejects_unsound_poison_flags() {
+        let input = std::env::temp_dir().join(format!(
+            "llvm2cprover-strict-unsound-{}.ll",
+            std::process::id()
+        ));
+        fs::write(&input, "define void @f() {\nentry:\n  ret void\n}\n")
+            .expect("failed to write temporary LLVM IR input");
+        let result = translate(
+            TranslationInput::Path(input.clone()),
+            Config {
+                unsound: UnsoundOptions::all(),
+                strict: BTreeSet::from([StrictFeature::PoisonFlags]),
+                ..Config::default()
+            },
+        );
+        fs::remove_file(input).expect("failed to remove temporary LLVM IR file");
+        let error = result
+            .expect_err("--strict=poison-flags with --unsound=poison-flags")
+            .to_string();
+        assert!(error.contains("--strict=poison-flags"), "{error}");
     }
 }

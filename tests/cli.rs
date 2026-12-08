@@ -699,6 +699,56 @@ entry:
 }
 
 #[test]
+fn unsound_poison_flags_are_reported_once_per_function() {
+    let input = input_file(
+        r#"
+define i32 @f(i32 %a, i32 %b) {
+entry:
+  %x = add nsw i32 %a, %b
+  %y = udiv exact i32 %x, %b
+  ret i32 %y
+}
+
+define i32 @g(i32 %a, i32 %b) {
+entry:
+  %x = add i32 %a, %b
+  ret i32 %x
+}
+"#,
+    );
+    let goto = input.with_extension("goto");
+    let report = input.with_extension("report.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_llvm2cprover"))
+        .arg("--input-format=ll")
+        .arg("--unsound=poison-flags")
+        .arg("--output")
+        .arg(&goto)
+        .arg("--report")
+        .arg(&report)
+        .arg(&input)
+        .output()
+        .expect("failed to run llvm2cprover");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report_json: Value = serde_json::from_slice(&fs::read(&report).expect("missing report"))
+        .expect("invalid report");
+    let approximations = report_json["approximations"]
+        .as_array()
+        .expect("approximations");
+    assert_eq!(approximations.len(), 1, "{approximations:?}");
+    assert_eq!(approximations[0]["feature"], "poison-flags");
+    assert_eq!(approximations[0]["function"], "f");
+
+    for path in [&input, &goto, &report] {
+        fs::remove_file(path).expect("failed to remove test artifact");
+    }
+}
+
+#[test]
 fn asm_manifest_reports_unmodellable_assembly_and_skips_noop_barriers() {
     let input = input_file(
         r#"

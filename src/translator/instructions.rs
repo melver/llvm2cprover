@@ -150,6 +150,8 @@ struct FunctionLowerer<'a, 'ctx, 'c> {
     /// Assertions that poison-generating flags hold under `--strict=poison-flags`, emitted after
     /// the instruction whose lowering checks them.
     poison_flags: RefCell<Vec<(Expr, &'static str)>>,
+    /// Whether `--unsound=poison-flags` dropped a flag in this function, reported once.
+    dropped_poison_flags: Cell<bool>,
     /// Number of `poison` locals created in this function, for unique names.
     poison_count: Cell<usize>,
     /// The object of each `alloca` lowered so far, for `stackrestore` to kill and
@@ -198,6 +200,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             next_tmp: 0,
             poison: RefCell::new(Vec::new()),
             poison_flags: RefCell::new(Vec::new()),
+            dropped_poison_flags: Cell::new(false),
             poison_count: Cell::new(0),
             alloca_slots: HashMap::new(),
             loop_headers: HashSet::new(),
@@ -242,6 +245,14 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         let end = prologue.len();
         self.declare_poison(&mut prologue, end, self.function_location());
         prologue.extend(body);
+        if self.dropped_poison_flags.get() {
+            self.report.approximation(
+                UnsoundFeature::PoisonFlags,
+                "poison-generating flags",
+                Some(&self.function_name),
+                &self.function_location(),
+            );
+        }
 
         self.symbols.update_fn_declaration_with_definition(
             self.function_name.clone(),
@@ -566,7 +577,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                         _ => return Ok(value),
                     };
                     let lost = arith(lost, lhs, rhs)?;
-                    Ok(self.poison_if(self.flag_poison(Some(lost), message), value))
+                    Ok(self.poison_if(self.poison_flag(Some(lost), Some(message)), value))
                 };
                 // GOTO cannot cast a vector as a whole to a 1-bit (`<N x i1>`) or signed lane
                 // type, and overflow predicates are scalar, so go lane by lane.
@@ -656,7 +667,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 None => wrap,
             });
         }
-        Ok(self.poison_if(wraps, value))
+        Ok(self.poison_if(self.poison_flag(wraps, None), value))
     }
 
     /// Integer `add`/`sub`/`mul`/`udiv`/`urem`/`and`/`or` on two scalars (or non-`i1` vectors) of
@@ -744,7 +755,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             "ashr exact shifting out a set bit"
         };
         let kept = self
-            .flag_poison(lost, message)
+            .poison_flag(lost, Some(message))
             .and(back)
             .map(|back| back.eq(lhs));
         let in_range = in_range.into_iter().chain(kept).reduce(Expr::and);
@@ -975,7 +986,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 .signed_view(lhs.clone())?
                 .bitxor(self.signed_view(rhs.clone())?);
             let message = "icmp samesign of operands with different signs";
-            self.flag_poison(Some(signs.is_negative()), message)
+            self.poison_flag(Some(signs.is_negative()), Some(message))
         } else {
             None
         };
@@ -1486,15 +1497,17 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 } else {
                     "uitofp nneg of a negative value"
                 };
-                changed.extend(self.flag_poison(Some(negative), message));
+                changed.extend(self.poison_flag(Some(negative), Some(message)));
             }
             if nuw {
                 let lost = back(InstructionOpcode::ZExt)?.neq(value.clone());
-                changed.extend(self.flag_poison(Some(lost), "trunc nuw changing the value"));
+                let message = Some("trunc nuw changing the value");
+                changed.extend(self.poison_flag(Some(lost), message));
             }
             if nsw {
                 let lost = back(InstructionOpcode::SExt)?.neq(value.clone());
-                changed.extend(self.flag_poison(Some(lost), "trunc nsw changing the value"));
+                let message = Some("trunc nsw changing the value");
+                changed.extend(self.poison_flag(Some(lost), message));
             }
             Ok(self.poison_if(changed.into_iter().reduce(Expr::or), cast))
         };
@@ -5353,20 +5366,27 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
     }
 
     /// `cond`, where a violated poison-generating flag makes a result `poison` (see
-    /// [`Self::poison_if`]). Under `--strict=poison-flags`, `None` instead, and an assertion that
-    /// `cond` does not hold (see [`StrictFeature::PoisonFlags`]).
-    fn flag_poison(&self, cond: Option<Expr>, message: &'static str) -> Option<Expr> {
-        if !self.strict.contains(&StrictFeature::PoisonFlags) {
-            return cond;
+    /// [`Self::poison_if`]), or `None` where the flag is not modeled as `poison`: under
+    /// `--unsound=poison-flags`, which drops it, and under `--strict=poison-flags` for flags with
+    /// a `message` (all but `nsw`/`nuw` on `add`/`sub`/`mul`/`shl`), which asserts that `cond`
+    /// does not hold instead (see [`StrictFeature::PoisonFlags`]).
+    fn poison_flag(&self, cond: Option<Expr>, message: Option<&'static str>) -> Option<Expr> {
+        let cond = cond?;
+        if self.unsound.contains(UnsoundFeature::PoisonFlags) {
+            self.dropped_poison_flags.set(true);
+            return None;
         }
-        if let Some(cond) = cond {
-            self.poison_flags.borrow_mut().push((cond.not(), message));
+        match message {
+            Some(message) if self.strict.contains(&StrictFeature::PoisonFlags) => {
+                self.poison_flags.borrow_mut().push((cond.not(), message));
+                None
+            }
+            _ => Some(cond),
         }
-        None
     }
 
     /// Declare the locals [`Self::poison`] handed out at `body[start]`, where the lowering of the
-    /// instruction that uses them begins, and append the [`Self::flag_poison`] assertions, which
+    /// instruction that uses them begins, and append the [`Self::poison_flag`] assertions, which
     /// read only its operands.
     fn declare_poison(&mut self, body: &mut Vec<Stmt>, start: usize, location: Location) {
         let decls = std::mem::take(self.poison.get_mut())

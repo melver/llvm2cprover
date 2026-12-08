@@ -51,6 +51,7 @@ enum CliUnsoundFeature {
     GlobalDtors,
     ExternWeak,
     FastMath,
+    PoisonFlags,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -224,6 +225,7 @@ fn main() -> std::process::ExitCode {
             CliUnsoundFeature::GlobalDtors => Some(UnsoundFeature::GlobalDtors),
             CliUnsoundFeature::ExternWeak => Some(UnsoundFeature::ExternWeak),
             CliUnsoundFeature::FastMath => Some(UnsoundFeature::FastMath),
+            CliUnsoundFeature::PoisonFlags => Some(UnsoundFeature::PoisonFlags),
         }))
     };
     let config = Config {

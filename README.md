@@ -201,17 +201,20 @@ Undefined behavior follows LLVM's split:
   `llvm.trap`, and `llvm.ubsantrap` lower to failing assertions.
 - `poison` and `undef` are fresh nondet values, and `freeze` is the identity.
   LLVM permits every explored execution, but undefined behavior triggered only
-  by `poison` (such as branching on it) goes unreported. `undef` and
-  `poison` global initializers lower to zero, matching LLVM codegen. A
-  violated `nsw`, `nuw`, `exact`, `disjoint`, `nneg`, or `samesign` flag
-  makes the result `poison`. `icmp samesign` on pointers fails closed.
-  `--strict=poison-flags` instead computes the plain result and asserts
-  `exact`, `disjoint`, `nneg`, `trunc nuw`/`nsw`, and `samesign` (property
-  class `poison`), leaving `nsw`/`nuw` on `add`, `sub`, `mul`, and `shl` as
-  `poison`. That is stricter than LLVM, where a violated flag is undefined
-  behavior only once its `poison` is used (a speculated instruction discarded
-  by a `select` is defined), but it avoids free nondet values that can slow
-  down the solver, e.g. as memory indices.
+  by `poison` (such as branching on it) goes unreported. `undef` and `poison`
+  global initializers lower to zero, matching LLVM codegen. A violated `nsw`,
+  `nuw`, `exact`, `disjoint`, `nneg`, or `samesign` flag makes the result
+  `poison`. `icmp samesign` on pointers fails closed. `--strict=poison-flags`
+  instead computes the plain result and asserts `exact`, `disjoint`, `nneg`,
+  `trunc nuw`/`nsw`, and `samesign` (property class `poison`), leaving
+  `nsw`/`nuw` on `add`, `sub`, `mul`, and `shl` as `poison`. That is stricter
+  than LLVM, where a violated flag is undefined behavior only once its `poison`
+  is used (a speculated instruction discarded by a `select` is defined), but it
+  avoids free nondet values that can slow down the solver, e.g. as memory
+  indices. `--unsound=poison-flags` ignores every poison-generating flag
+  (including `nsw`/`nuw` on arithmetic) and uses the plain result, which LLVM
+  need not preserve for a violated flag; `--strict=poison-flags` contradicts it
+  and is rejected.
 - Attributes and metadata (`noalias`, `nonnull`, `align`, `!range`, ...) are
   ignored, so the undefined behavior or `poison` they imply goes unreported.
 
@@ -294,14 +297,15 @@ construct. In particular:
   such as `__CPROVER_havoc_object` or the threading primitives stay ordinary
   calls
 
-Unsupported approximations are opt-in by feature: `--unsound=varargs` ignores
-`va_start`, `va_end`, and `va_copy`; `--unsound=module-asm` ignores
-module-level inline assembly; `--unsound=global-dtors` ignores
-`llvm.global_dtors` and `.fini_array`; `--unsound=extern-weak` assumes
-`extern_weak` symbols are linked; `--unsound=fast-math` ignores fast-math flags
-and verifies the IEEE result. Bare `--unsound` enables all available
-approximations and prints a warning; automation should use explicit selectors.
-Every approximation actually taken is included in `--report` output.
+Unsound approximations are opt-in by feature: `--unsound=varargs` ignores
+`va_start`, `va_end`, and `va_copy`; `--unsound=module-asm` ignores module-level
+inline assembly; `--unsound=global-dtors` ignores `llvm.global_dtors` and
+`.fini_array`; `--unsound=extern-weak` assumes `extern_weak` symbols are linked;
+`--unsound=fast-math` ignores fast-math flags and verifies the IEEE result;
+`--unsound=poison-flags` ignores poison-generating flags (reported once per
+function in which one could yield `poison`). Bare `--unsound` enables all
+available approximations and prints a warning; automation should use explicit
+selectors. Every approximation actually taken is included in `--report` output.
 
 Stricter-than-LLVM checks are opt-in by feature as well; they may raise false
 alarms but never hide undefined behavior, so `--report` does not list them.

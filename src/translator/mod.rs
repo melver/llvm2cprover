@@ -47,7 +47,7 @@ use serde::Serialize;
 
 use crate::contracts;
 use crate::util;
-use crate::{Config, InputFormat, UnsoundFeature, UnsoundOptions};
+use crate::{Config, InputFormat, StrictFeature, UnsoundFeature, UnsoundOptions};
 
 mod analysis;
 mod asm_manifest;
@@ -236,6 +236,11 @@ impl Translator {
         }
         if self.config.esbmc && !self.config.enforce_contract.is_empty() {
             bail!("--esbmc does not support --enforce-contract, which needs CBMC's DFCC pass");
+        }
+        if self.config.unsound.contains(UnsoundFeature::PoisonFlags)
+            && self.config.strict.contains(&StrictFeature::PoisonFlags)
+        {
+            bail!("--strict=poison-flags contradicts --unsound=poison-flags");
         }
         let resolved_machine_model =
             util::resolve_machine_model_kind(&module, self.config.machine_model)?;
