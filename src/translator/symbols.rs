@@ -101,10 +101,9 @@ impl SymbolBuilder {
         // struct is first interned there without target data, the unpadded tag
         // gets cached and later body lowering reuses the wrong layout.
         let data_layout = module.get_data_layout();
+        // An empty string is LLVM's default layout, which the module then uses.
         let data_layout_str = data_layout.as_str().to_str().unwrap_or_default();
-        if !data_layout_str.is_empty() {
-            self.lowerer.set_target_data(data_layout_str);
-        }
+        self.lowerer.set_target_data(data_layout_str);
         self.collect_pointer_hints(module, cone)?;
         let mut symbols = SymbolTable::new(machine_model);
         insert_runtime_symbols(&mut symbols);
@@ -118,10 +117,7 @@ impl SymbolBuilder {
                 continue;
             }
             check_extern_weak(&name, global.get_linkage(), unsound, report)?;
-            let slots = self
-                .lowerer
-                .target_data()
-                .and_then(|target| analysis::pointer_slots(global, target));
+            let slots = analysis::pointer_slots(global, self.lowerer.target_data());
             let typ = match slots {
                 Some(slots) => Type::void_pointer().array_of(slots),
                 None => self

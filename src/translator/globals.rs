@@ -19,7 +19,6 @@ use inkwell::llvm_sys::core::{
 };
 use inkwell::llvm_sys::prelude::LLVMTypeRef;
 use inkwell::llvm_sys::target::{LLVMABISizeOfType, LLVMOffsetOfElement};
-use inkwell::targets::TargetData;
 use inkwell::types::{AnyTypeEnum, AsTypeRef, BasicTypeEnum};
 use inkwell::values::{
     AnyValue, ArrayValue, AsValueRef, BasicValueEnum, FloatValue, FunctionValue, GlobalValue,
@@ -576,16 +575,7 @@ impl GlobalLowerer {
         lowerer: &TypeLowerer,
         symbols: &SymbolTable,
     ) -> std::result::Result<i64, Diagnostic> {
-        // A module without a data layout string uses LLVM's default layout.
-        let default;
-        let td = match lowerer.target_data() {
-            Some(target) => target,
-            None => {
-                default = TargetData::create("");
-                &default
-            }
-        }
-        .as_mut_ptr();
+        let td = lowerer.target_data().as_mut_ptr();
         // LLVM aborts on the size of a scalable vector; every type below is nested in `src_type`.
         if contains_scalable_vector(src_type) {
             return Err(self.unsupported(symbol, "constant GEP over a scalable vector"));

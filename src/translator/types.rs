@@ -47,7 +47,7 @@ enum PointerHint {
 /// feed back recovered pointee hints from loads, stores, GEPs, calls, and
 /// returns so typed pointers can be reconstructed from opaque LLVM `ptr`
 /// values.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TypeLowerer {
     aggregate_symbols: Vec<Symbol>,
     named_structs: BTreeSet<String>,
@@ -59,26 +59,35 @@ pub struct TypeLowerer {
     next_anonymous_struct: usize,
     pointer_hints: HashMap<usize, PointerHint>,
     function_return_hints: HashMap<usize, PointerHint>,
-    target_data: Option<TargetData>,
+    target_data: TargetData,
+}
+
+impl Default for TypeLowerer {
+    fn default() -> Self {
+        Self {
+            aggregate_symbols: Vec::new(),
+            named_structs: BTreeSet::new(),
+            packed_structs: BTreeSet::new(),
+            misaligned_structs: HashSet::new(),
+            anonymous_structs: HashMap::new(),
+            next_anonymous_struct: 0,
+            pointer_hints: HashMap::new(),
+            function_return_hints: HashMap::new(),
+            // An empty layout string is LLVM's default layout.
+            target_data: TargetData::create(""),
+        }
+    }
 }
 
 impl TypeLowerer {
-    /// Set the LLVM data layout used for struct padding computation.
-    ///
-    /// Without a data layout the lowerer emits struct fields with no explicit
-    /// padding.  CBMC's static bounds checker then computes a sizeof by summing
-    /// field sizes without alignment gaps, which is incorrect for structs that
-    /// contain fields requiring non-trivial alignment.  Providing the module's
-    /// data layout string lets the lowerer insert explicit `$pad` components
-    /// that match the gaps LLVM itself would place, so CBMC sees the correct
-    /// layout.
+    /// Set the module's LLVM data layout, which struct padding and memory layout checks follow.
     pub fn set_target_data(&mut self, data_layout: &str) {
-        self.target_data = Some(TargetData::create(data_layout));
+        self.target_data = TargetData::create(data_layout);
     }
 
-    /// The module's data layout, if it has one.
-    pub(super) fn target_data(&self) -> Option<&TargetData> {
-        self.target_data.as_ref()
+    /// The module's data layout.
+    pub(super) fn target_data(&self) -> &TargetData {
+        &self.target_data
     }
 
     /// Lower any LLVM type into its GOTO representation.
@@ -188,7 +197,8 @@ impl TypeLowerer {
         typ: AnyTypeEnum<'_>,
         usage: MemoryUse,
     ) -> std::result::Result<(), Diagnostic> {
-        let (Some(td), Ok(basic)) = (&self.target_data, BasicTypeEnum::try_from(typ)) else {
+        let td = &self.target_data;
+        let Ok(basic) = BasicTypeEnum::try_from(typ) else {
             return Ok(());
         };
         let lowered = Self::lowered_bit_size(td, basic);
@@ -347,57 +357,45 @@ impl TypeLowerer {
         let mut pad_counter: usize = 0;
         let mut misaligned = false;
 
-        if let Some(td) = &self.target_data {
-            // Track the cursor in bits and advance by the lowered GOTO field's
-            // actual bit span rather than LLVM's ABI size: non-ABI-sized integers
-            // like `i24` lower to a 24-bit bitvector in CBMC even though LLVM's
-            // `get_abi_size` reports 4 bytes, so advancing by ABI size would omit
-            // the trailing padding CBMC needs to match LLVM's allocation size.
-            let mut cursor_bits: u64 = 0;
-            for i in 0..nfields {
-                let field_offset_bits = td
-                    .offset_of_element(&typ, i as u32)
-                    .map_or(cursor_bits, |off| off * 8);
-                // A lowered field larger than its LLVM slot cannot match LLVM's layout. The
-                // struct is still fine as an SSA value, so only memory uses reject it.
-                misaligned |= field_offset_bits < cursor_bits
-                    || self
-                        .check_memory_layout(field_types[i].as_any_type_enum(), MemoryUse::Object)
-                        .is_err();
-                // Insert padding between cursor and this field's actual start.
-                if field_offset_bits > cursor_bits {
-                    components.push(DatatypeComponent::padding(
-                        format!("$pad{pad_counter}"),
-                        field_offset_bits - cursor_bits,
-                    ));
-                    pad_counter += 1;
-                }
-                components.push(DatatypeComponent::field(
-                    format!("field{i}"),
-                    goto_fields[i].clone(),
-                ));
-                cursor_bits = field_offset_bits + Self::lowered_bit_size(td, field_types[i]);
-            }
-            // Trailing padding to reach the struct's total ABI size.
-            let struct_bits = td.get_abi_size(&typ) * 8;
-            misaligned |= struct_bits < cursor_bits;
-            if struct_bits > cursor_bits {
+        let td = &self.target_data;
+        // Track the cursor in bits and advance by the lowered GOTO field's
+        // actual bit span rather than LLVM's ABI size: non-ABI-sized integers
+        // like `i24` lower to a 24-bit bitvector in CBMC even though LLVM's
+        // `get_abi_size` reports 4 bytes, so advancing by ABI size would omit
+        // the trailing padding CBMC needs to match LLVM's allocation size.
+        let mut cursor_bits: u64 = 0;
+        for i in 0..nfields {
+            let field_offset_bits = td
+                .offset_of_element(&typ, i as u32)
+                .map_or(cursor_bits, |off| off * 8);
+            // A lowered field larger than its LLVM slot cannot match LLVM's layout. The
+            // struct is still fine as an SSA value, so only memory uses reject it.
+            misaligned |= field_offset_bits < cursor_bits
+                || self
+                    .check_memory_layout(field_types[i].as_any_type_enum(), MemoryUse::Object)
+                    .is_err();
+            // Insert padding between cursor and this field's actual start.
+            if field_offset_bits > cursor_bits {
                 components.push(DatatypeComponent::padding(
                     format!("$pad{pad_counter}"),
-                    struct_bits - cursor_bits,
+                    field_offset_bits - cursor_bits,
                 ));
+                pad_counter += 1;
             }
-        } else {
-            // No data layout available; emit fields without padding.  CBMC
-            // will compute an incorrect sizeof for structs with alignment gaps,
-            // but this path is only hit for unusual translation configurations.
-            components = goto_fields
-                .into_iter()
-                .enumerate()
-                .map(|(index, goto_type)| {
-                    DatatypeComponent::field(format!("field{index}"), goto_type)
-                })
-                .collect();
+            components.push(DatatypeComponent::field(
+                format!("field{i}"),
+                goto_fields[i].clone(),
+            ));
+            cursor_bits = field_offset_bits + Self::lowered_bit_size(td, field_types[i]);
+        }
+        // Trailing padding to reach the struct's total ABI size.
+        let struct_bits = td.get_abi_size(&typ) * 8;
+        misaligned |= struct_bits < cursor_bits;
+        if struct_bits > cursor_bits {
+            components.push(DatatypeComponent::padding(
+                format!("$pad{pad_counter}"),
+                struct_bits - cursor_bits,
+            ));
         }
         if misaligned {
             self.misaligned_structs.insert(typ.as_type_ref() as usize);
