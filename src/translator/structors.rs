@@ -14,7 +14,7 @@ use inkwell::llvm_sys::core::{
 };
 use inkwell::llvm_sys::prelude::LLVMValueRef;
 use inkwell::module::{Linkage, Module};
-use inkwell::values::{AsValueRef, BasicValueEnum, FunctionValue, GlobalValue};
+use inkwell::values::{AsValueRef, FunctionValue, GlobalValue, IntValue};
 
 use super::{Diagnostic, UnsupportedFeature, unwrap_global_alias};
 use crate::{UnsoundFeature, UnsoundOptions};
@@ -238,10 +238,7 @@ fn section_entries(global: GlobalValue<'_>) -> Result<Vec<FunctionValue<'_>>> {
 /// entry depends on; within one module that global is never discarded, so it is ignored.
 fn structors(global: GlobalValue<'_>) -> Result<Vec<(u64, FunctionValue<'_>)>> {
     let name = global.get_name().to_string_lossy().into_owned();
-    let array = global.get_initializer().map(|array| array.as_value_ref());
-    let Some(array) = array.filter(|&array| unsafe {
-        LLVMGetTypeKind(LLVMTypeOf(array)) == LLVMTypeKind::LLVMArrayTypeKind
-    }) else {
+    let Some(array) = global.get_initializer().map(|array| array.as_value_ref()) else {
         bail!("malformed {name}");
     };
     if !unsafe { LLVMGetFirstUse(global.as_value_ref()) }.is_null() {
@@ -251,25 +248,11 @@ fn structors(global: GlobalValue<'_>) -> Result<Vec<(u64, FunctionValue<'_>)>> {
     let len = unsafe { LLVMGetArrayLength2(LLVMTypeOf(array)) };
     let len = u32::try_from(len).map_err(|_| anyhow!("malformed {name}"))?;
     for index in 0..len {
+        // The verifier guarantees `{ i32, ptr, ptr }` entries; the priority may be non-constant.
         let entry = unsafe { LLVMGetAggregateElement(array, index) };
-        if entry.is_null() {
-            bail!("malformed {name} entry {index}");
-        }
-        let priority = unsafe { LLVMGetAggregateElement(entry, 0) };
+        let priority = unsafe { IntValue::new(LLVMGetAggregateElement(entry, 0)) };
         let function = unsafe { LLVMGetAggregateElement(entry, 1) };
-        let is_pointer = |value| unsafe {
-            LLVMGetTypeKind(LLVMTypeOf(value)) == LLVMTypeKind::LLVMPointerTypeKind
-        };
-        if function.is_null() || priority.is_null() || !is_pointer(function) {
-            bail!("malformed {name} entry {index}");
-        }
-        let priority = match unsafe { BasicValueEnum::new(priority) } {
-            BasicValueEnum::IntValue(priority) if priority.get_type().get_bit_width() == 32 => {
-                priority.get_zero_extended_constant()
-            }
-            _ => None,
-        };
-        let Some(priority) = priority else {
+        let Some(priority) = priority.get_zero_extended_constant() else {
             bail!("malformed {name} entry {index}");
         };
         if unsafe { LLVMIsNull(function) } != 0 {
