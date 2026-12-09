@@ -513,6 +513,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             InstructionOpcode::Add
             | InstructionOpcode::Sub
             | InstructionOpcode::Mul
+            // SAFETY: add/sub/mul/shl are `OverflowingBinaryOperator`s, as `LLVMGetN{S,U}W` need.
             | InstructionOpcode::Shl => unsafe {
                 let value = instruction.as_value_ref();
                 (LLVMGetNSW(value) != 0, LLVMGetNUW(value) != 0)
@@ -526,6 +527,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             (false, false)
         };
         let (nsw, nuw) = (nsw && may_nsw, nuw && may_nuw);
+        // SAFETY: `LLVMGetExact` runs only on udiv/sdiv/lshr/ashr, all `PossiblyExactOperator`s.
         let exact = matches!(
             opcode,
             InstructionOpcode::UDiv
@@ -533,6 +535,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 | InstructionOpcode::LShr
                 | InstructionOpcode::AShr
         ) && unsafe { LLVMGetExact(instruction.as_value_ref()) != 0 };
+        // SAFETY: `LLVMGetIsDisjoint` runs only on `or`, a `PossiblyDisjointInst`.
         let disjoint = opcode == InstructionOpcode::Or
             && unsafe { LLVMGetIsDisjoint(instruction.as_value_ref()) != 0 };
         let value = match opcode {
@@ -852,9 +855,13 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
 
         let mut cases = Vec::new();
         for successor_index in
-            1..unsafe { inkwell::llvm_sys::core::LLVMGetNumSuccessors(instruction.as_value_ref()) }
+            // SAFETY: `instruction` is a switch, a terminator as `LLVMGetNumSuccessors` requires.
+            1..unsafe {
+                inkwell::llvm_sys::core::LLVMGetNumSuccessors(instruction.as_value_ref())
+            }
         {
             let case = self.lower_switch_case_value(instruction, successor_index)?;
+            // SAFETY: `instruction` is a switch, and `successor_index` < its successor count.
             let dest = unsafe {
                 BasicBlock::new(inkwell::llvm_sys::core::LLVMGetSuccessor(
                     instruction.as_value_ref(),
@@ -890,6 +897,8 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
     ) -> Result<Expr> {
         // Inkwell exposes switch successors as blocks only; case constants still come
         // from the raw C API indexed by successor, with slot 0 reserved for default.
+        // SAFETY: `instruction` is a switch, and the caller passes 1 <= `successor_index` < its
+        // successor count.
         let raw = unsafe { LLVMGetSwitchCaseValue(instruction.as_value_ref(), successor_index) };
         if raw.is_null() {
             return Err(Diagnostic::unsupported_feature(
@@ -901,6 +910,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         }
         // CBMC now requires switch case operands to carry a non-nil source location, but LLVM
         // case constants arrive as raw values detached from the parent switch instruction.
+        // SAFETY: `raw` is a non-null case `ConstantInt`, so it has a basic (integer) type.
         self.lower_value(unsafe { BasicValueEnum::new(raw) })
             .map(|expr| expr.with_location(self.instruction_location(instruction)))
     }
@@ -942,6 +952,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             )
             .with_symbol(self.function_name.clone())
         })?;
+        // SAFETY: `instruction` is an icmp, as `LLVMGetICmpSameSign` requires.
         let samesign = unsafe { LLVMGetICmpSameSign(instruction.as_value_ref()) != 0 };
         let lhs = self.lower_operand(instruction, 0)?;
         let rhs = self.lower_operand(instruction, 1)?;
@@ -1476,9 +1487,11 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         let target = result.typ().clone();
         let raw = instruction.as_value_ref();
         let (nneg, nuw, nsw) = match opcode {
+            // SAFETY: zext/uitofp are `PossiblyNonNegInst`s, as `LLVMGetNNeg` requires.
             InstructionOpcode::ZExt | InstructionOpcode::UIToFP => unsafe {
                 (LLVMGetNNeg(raw) != 0, false, false)
             },
+            // SAFETY: `LLVMGetN{U,S}W` call `Instruction::hasNo*Wrap`, which accept trunc.
             InstructionOpcode::Trunc => unsafe {
                 (false, LLVMGetNUW(raw) != 0, LLVMGetNSW(raw) != 0)
             },
@@ -1820,6 +1833,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             .with_location(loc)
         })?;
 
+        // SAFETY: `call` is a call site (`CallBase`), as `LLVMGetCalledValue` requires.
         let raw_callee = unsafe { LLVMGetCalledValue(call.as_value_ref()) };
         if self.try_lower_inline_asm_call(instruction, raw_callee, body)? {
             return Ok(());
@@ -1945,9 +1959,11 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             // Declare the result even if no candidate exists, so later uses still resolve.
             self.declare_instruction_result(instruction)?;
         }
+        // SAFETY: `raw_callee` is a call's callee operand, a live pointer (basic-typed) value.
         let target = self
             .lower_value(unsafe { BasicValueEnum::new(raw_callee) })?
             .cast_to(Type::void_pointer());
+        // SAFETY: `instruction` is a `CallBase`, as `LLVMGetCalledFunctionType` requires.
         let typ = unsafe { LLVMGetCalledFunctionType(instruction.as_value_ref()) } as usize;
         let candidates = dispatch.candidates(&self.function_name, typ);
         let message = format!(
@@ -2023,6 +2039,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             .with_symbol(self.function_name.clone())
             .with_location(loc)
         })?;
+        // SAFETY: `instruction` is an invoke, as `LLVMGetNormalDest` requires.
         let normal_dest = unsafe { BasicBlock::new(LLVMGetNormalDest(instruction.as_value_ref())) }
             .ok_or_else(|| {
                 Diagnostic::unsupported_feature(
@@ -2032,6 +2049,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 .with_symbol(self.function_name.clone())
                 .with_location(loc)
             })?;
+        // SAFETY: `instruction` is an invoke, as `LLVMGetUnwindDest` requires.
         let unwind_dest = unsafe { BasicBlock::new(LLVMGetUnwindDest(instruction.as_value_ref())) }
             .ok_or_else(|| {
                 Diagnostic::unsupported_feature(
@@ -2042,6 +2060,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 .with_location(loc)
             })?;
         let args = self.invoke_args(instruction)?;
+        // SAFETY: `instruction` is an invoke (`CallBase`), as `LLVMGetCalledValue` requires.
         let raw_callee = unsafe { LLVMGetCalledValue(instruction.as_value_ref()) };
         if self.try_lower_inline_asm_call(instruction, raw_callee, body)? {
             body.push(self.branch_to(predecessor, normal_dest)?);
@@ -2129,7 +2148,9 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             self.unsupported_control_flow("callbr lowered without current block", loc)
         })?;
         let raw_instruction = instruction.as_value_ref();
+        // SAFETY: `raw_instruction` is a callbr (`CallBase`), as `LLVMGetCalledValue` requires.
         let raw_callee = unsafe { LLVMGetCalledValue(raw_instruction) };
+        // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
         if unsafe { LLVMIsAInlineAsm(raw_callee) }.is_null() {
             return Err(self
                 .unsupported_control_flow("unsupported non-assembly callbr", loc)
@@ -2138,6 +2159,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
 
         // A callbr's successors are its fallthrough followed by its indirect destinations, so
         // the generic terminator API enumerates exactly the edges this lowering must cover.
+        // SAFETY: callbr is a terminator, as `LLVMGetNumSuccessors` requires.
         let successor_count = unsafe { LLVMGetNumSuccessors(raw_instruction) };
         if successor_count < 2 {
             return Err(self
@@ -2147,6 +2169,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 )
                 .into());
         }
+        // SAFETY: `LLVMGetNumOperandBundles` casts to `CallBase`, which callbr is.
         if unsafe { LLVMGetNumOperandBundles(raw_instruction) } != 0 {
             return Err(self
                 .unsupported_control_flow("callbr operand bundles are unsupported", loc)
@@ -2154,6 +2177,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         }
         // Arguments, one label per successor, and the callee plus fallthrough operands. Anything
         // else means an operand shape this lowering does not understand.
+        // SAFETY: callbr is a `CallBase`, as `LLVMGetNumArgOperands` requires.
         let expected_operands = unsafe { LLVMGetNumArgOperands(raw_instruction) }
             .checked_add(successor_count)
             .and_then(|count| count.checked_add(1))
@@ -2166,6 +2190,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
 
         let successors = (0..successor_count)
             .map(|index| {
+                // SAFETY: `raw_instruction` is a callbr, and `index` < its successor count.
                 unsafe { BasicBlock::new(LLVMGetSuccessor(raw_instruction, index)) }
                     .ok_or_else(|| self.unsupported_control_flow("malformed callbr successor", loc))
             })
@@ -2262,6 +2287,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         raw_callee: LLVMValueRef,
         body: &mut Vec<Stmt>,
     ) -> Result<bool> {
+        // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
         if unsafe { LLVMIsAInlineAsm(raw_callee) }.is_null() {
             return Ok(false);
         }
@@ -2329,6 +2355,8 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 .with_location(loc)
                 .into());
             }
+            // SAFETY: `instruction` is a call, invoke, or callbr (`CallBase`), as
+            // `LLVMGetNumArgOperands` requires.
             let arguments = (0..unsafe { LLVMGetNumArgOperands(instruction.as_value_ref()) })
                 .map(|index| self.lower_operand(instruction, index))
                 .collect::<Result<Vec<_>>>()?;
@@ -2573,6 +2601,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
     }
 
     fn invoke_args(&mut self, instruction: InstructionValue<'ctx>) -> Result<Vec<Expr>> {
+        // SAFETY: `instruction` is an invoke (`CallBase`), as `LLVMGetNumArgOperands` requires.
         (0..unsafe { LLVMGetNumArgOperands(instruction.as_value_ref()) })
             .map(|index| self.lower_operand(instruction, index))
             .collect()
@@ -2584,7 +2613,10 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         raw_callee: LLVMValueRef,
         location: Location,
     ) -> Result<Expr> {
+        // SAFETY: `raw_callee` is a call's callee operand, a live pointer (basic-typed) value.
         let callee = self.lower_value(unsafe { BasicValueEnum::new(raw_callee) })?;
+        // SAFETY: `instruction` is a `CallBase`, so `LLVMGetCalledFunctionType` returns a function
+        // type.
         let function_type = self.types.lower_function(unsafe {
             FunctionType::new(LLVMGetCalledFunctionType(instruction.as_value_ref()))
         })?;
@@ -3238,10 +3270,13 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         if callee_name.starts_with("llvm.lifetime.start") {
             // The object starts out poison, so havoc it: stack coloring may have reused the slot
             // since an earlier `lifetime.end`. The pointer is the last argument.
+            // SAFETY: `instruction` is a call or invoke (`CallBase`), as `LLVMGetNumArgOperands`
+            // requires.
             let ptr = unsafe { LLVMGetNumArgOperands(instruction.as_value_ref()) }
                 .checked_sub(1)
                 .and_then(|index| instruction.get_operand(index))
                 .and_then(|op| op.value());
+            // SAFETY: `LLVMIsUndef` accepts any value.
             if ptr.is_some_and(|ptr| unsafe { LLVMIsUndef(ptr.as_value_ref()) } != 0) {
                 return Ok(true);
             }
@@ -3787,6 +3822,8 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         let Ok(name) = std::ffi::CString::new(name) else {
             return false;
         };
+        // SAFETY: `self.function` is a global of the live module; `name` is NUL-terminated, and
+        // `LLVMGetNamedFunction` returns null or a `Function`, as `LLVMCountBasicBlocks` needs.
         unsafe {
             let module = LLVMGetGlobalParent(self.function.as_value_ref());
             let function = LLVMGetNamedFunction(module, name.as_ptr());
@@ -4584,8 +4621,10 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         );
 
         let ptr = self.lower_operand(instruction, 0)?;
+        // SAFETY: `instruction` is a cmpxchg, which the verifier guarantees has 3 operands.
         let compared = unsafe { LLVMTypeOf(LLVMGetOperand(instruction.as_value_ref(), 1)) };
         self.types
+            // SAFETY: `compared` is a live type (int or ptr, as the verifier requires of cmpxchg).
             .check_memory_layout(unsafe { AnyTypeEnum::new(compared) }, MemoryUse::Access)?;
         let cmp = self
             .lower_operand(instruction, 1)?
@@ -4779,6 +4818,8 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         // Undef mask lanes are unconstrained in LLVM IR; emit nondet for those lanes rather
         // than silently pinning them to one arbitrary source element.
         let value = self.map_lanes(result.typ(), |lane| {
+            // SAFETY: `instruction` is a shufflevector, and `lane` < the result width, which is
+            // its mask length.
             let mask = unsafe { LLVMGetMaskValue(instruction.as_value_ref(), lane as u32) };
             if mask < 0 {
                 return Ok(util::nondet_expr(elem_type.clone(), self.symbols));
@@ -4992,12 +5033,15 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
 
     fn validate_landingpad_shape(&mut self, instruction: InstructionValue<'ctx>) -> Result<()> {
         let loc = self.instruction_location(instruction);
+        // SAFETY: `instruction` is a landingpad, as `LLVMGetNumClauses` requires.
         let clause_count = unsafe { LLVMGetNumClauses(instruction.as_value_ref()) };
+        // SAFETY: `instruction` is a landingpad, as `LLVMIsCleanup` requires.
         let cleanup = unsafe { LLVMIsCleanup(instruction.as_value_ref()) != 0 };
         if clause_count == 0 && cleanup {
             return Ok(());
         }
         if clause_count == 1 {
+            // SAFETY: the landingpad has one clause, a catch (ptr) or filter (array) constant.
             let clause =
                 unsafe { BasicValueEnum::new(LLVMGetClause(instruction.as_value_ref(), 0)) };
             if clause.is_pointer_value() && clause.into_pointer_value().is_null() {
@@ -5143,6 +5187,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
 
         // undef in a function body means "any value" — unlike global undef which
         // follows C static-storage zero-init (handled in GlobalLowerer).
+        // SAFETY: `LLVMIsUndef` accepts any value.
         if unsafe { LLVMIsUndef(value.as_value_ref()) } != 0 {
             return Ok(self.poison(typ));
         }
@@ -5513,8 +5558,10 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         // Inkwell panics converting a `metadata` or `token` operand to a value; only intrinsics
         // take one, and those that are supported never lower it.
         if index < instruction.get_num_operands() {
+            // SAFETY: `index` < the operand count, so `LLVMGetOperand` returns a live operand.
             let raw = unsafe { LLVMGetOperand(instruction.as_value_ref(), index) };
             if matches!(
+                // SAFETY: `raw` is a live value; `LLVMTypeOf` and `LLVMGetTypeKind` accept any.
                 unsafe { LLVMGetTypeKind(LLVMTypeOf(raw)) },
                 LLVMTypeKind::LLVMMetadataTypeKind | LLVMTypeKind::LLVMTokenTypeKind
             ) {
@@ -5556,14 +5603,18 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         // `GlobalAlias`; peel constant expressions and alias wrappers down to the global.
         loop {
             raw = super::unwrap_global_alias(raw);
+            // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
             if unsafe { LLVMIsAConstantExpr(raw).is_null() } {
                 break;
             }
+            // SAFETY: `raw` is a `ConstantExpr`, and every constant-expression kind has operand 0.
             raw = unsafe { LLVMGetOperand(raw, 0) };
         }
+        // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
         if unsafe { LLVMIsAGlobalVariable(raw).is_null() } {
             return None;
         }
+        // SAFETY: `raw` is a non-null `GlobalVariable`, as `GlobalValue::new` requires.
         let BasicValueEnum::ArrayValue(array) =
             unsafe { GlobalValue::new(raw) }.get_initializer()?
         else {
@@ -5575,6 +5626,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         // `as_const_string` (`LLVMGetAsString`) performs an unchecked `ConstantDataSequential`
         // downcast (as does `LLVMIsConstantString` in LLVM's C API) and reads raw element bytes.
         if elem.get_bit_width() != 8
+            // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
             || unsafe { LLVMIsAConstantDataSequential(array.as_value_ref()).is_null() }
         {
             return None;

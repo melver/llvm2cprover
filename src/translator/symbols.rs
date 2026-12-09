@@ -858,6 +858,7 @@ impl<'ctx> ConeBuilder<'_, 'ctx> {
     }
 
     fn visit_constant_value(&mut self, raw: LLVMValueRef) {
+        // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
         if raw.is_null() || unsafe { LLVMIsAConstant(raw) }.is_null() {
             return;
         }
@@ -865,20 +866,25 @@ impl<'ctx> ConeBuilder<'_, 'ctx> {
         if raw.is_null() {
             return;
         }
+        // SAFETY: `FunctionValue::new` returns `None` for null or non-function values.
         if let Some(function) = unsafe { FunctionValue::new(raw) } {
             let name = function.get_name().to_string_lossy().into_owned();
             self.mark_function_address_taken(&name);
             return;
         }
+        // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
         if unsafe { !LLVMIsAGlobalVariable(raw).is_null() } {
+            // SAFETY: `raw` is a non-null global variable, i.e. a `GlobalValue`.
             let global = unsafe { GlobalValue::new(raw) };
             let name = global.get_name().to_string_lossy().into_owned();
             self.mark_global_reachable(&name);
             return;
         }
+        // SAFETY: `raw` is a `Constant`, hence a `User`.
         let operand_count = unsafe { LLVMGetNumOperands(raw) };
         debug_assert!(operand_count >= 0);
         for index in 0..operand_count as u32 {
+            // SAFETY: `index` < the operand count of `raw`.
             self.visit_constant_value(unsafe { LLVMGetOperand(raw, index) });
         }
     }
@@ -892,8 +898,11 @@ impl<'ctx> ConeBuilder<'_, 'ctx> {
                     opcode,
                     InstructionOpcode::Call | InstructionOpcode::Invoke | InstructionOpcode::CallBr
                 ) {
+                    // SAFETY: `raw_inst` is a call/invoke/callbr, i.e. a `CallBase`.
                     let raw_callee = unsafe { LLVMGetCalledValue(raw_inst) };
+                    // SAFETY: `raw_inst` is a `CallBase`, as above.
                     let arg_count = unsafe { LLVMGetNumArgOperands(raw_inst) };
+                    // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
                     if unsafe { !LLVMIsAInlineAsm(raw_callee).is_null() } {
                         if self.contracts.has_inline_asm_models()
                             && let Ok(metadata) = super::asm_manifest::decode_inline_asm(raw_callee)
@@ -934,12 +943,15 @@ impl<'ctx> ConeBuilder<'_, 'ctx> {
                         self.visit_constant_value(raw_callee);
                     }
                     for index in 0..arg_count {
+                        // SAFETY: Arguments are the leading operands, so `index` < operand count.
                         self.visit_constant_value(unsafe { LLVMGetOperand(raw_inst, index) });
                     }
                 } else {
+                    // SAFETY: Every instruction is a `User`.
                     let operand_count = unsafe { LLVMGetNumOperands(raw_inst) };
                     debug_assert!(operand_count >= 0);
                     for index in 0..operand_count as u32 {
+                        // SAFETY: `index` < the operand count of `raw_inst`.
                         self.visit_constant_value(unsafe { LLVMGetOperand(raw_inst, index) });
                     }
                 }

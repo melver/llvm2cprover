@@ -54,6 +54,7 @@ pub(super) fn lowering_order(
         .iter()
         .map(|bb| {
             successors(bb.as_mut_ptr())
+                // SAFETY: `succ` is a successor of a terminator in `function`; null maps to None.
                 .filter_map(|succ| unsafe { BasicBlock::new(succ) })
                 .filter_map(|succ| index.get(&succ).copied())
                 .collect()
@@ -74,12 +75,15 @@ pub(super) fn lowering_order(
 
 /// The successors of `bb`.
 fn successors(bb: LLVMBasicBlockRef) -> impl Iterator<Item = LLVMBasicBlockRef> {
+    // SAFETY: `bb` is a live block; LLVM returns null if it has no terminator.
     let term = unsafe { LLVMGetBasicBlockTerminator(bb) };
     let n_succs = if term.is_null() {
         0
     } else {
+        // SAFETY: `term` is a non-null terminator instruction.
         unsafe { LLVMGetNumSuccessors(term) }
     };
+    // SAFETY: `n_succs` > 0 only if `term` is a non-null terminator, and `i` < `n_succs`.
     (0..n_succs).map(move |i| unsafe { LLVMGetSuccessor(term, i) })
 }
 
@@ -131,6 +135,7 @@ fn blocks_in_rpo(function: FunctionValue<'_>) -> Vec<BasicBlock<'_>> {
     // Storing the terminator avoids re-fetching it on every iteration.
     // Marking blocks visited at push-time prevents them from being pushed twice.
     let entry_ptr = entry.as_mut_ptr();
+    // SAFETY: `entry_ptr` is a live block; LLVM returns null if it has no terminator.
     let entry_term = unsafe { LLVMGetBasicBlockTerminator(entry_ptr) };
     visited.insert(entry_ptr);
     let mut stack: Vec<(LLVMBasicBlockRef, LLVMValueRef, u32)> = vec![(entry_ptr, entry_term, 0)];
@@ -140,13 +145,16 @@ fn blocks_in_rpo(function: FunctionValue<'_>) -> Vec<BasicBlock<'_>> {
         let n_succs = if term.is_null() {
             0
         } else {
+            // SAFETY: `term` is a non-null terminator instruction.
             unsafe { LLVMGetNumSuccessors(term) }
         };
         let idx = *next_succ;
         if idx < n_succs {
             *next_succ += 1;
+            // SAFETY: `idx` < `n_succs`, which is nonzero only for a non-null terminator `term`.
             let succ = unsafe { LLVMGetSuccessor(term, idx) };
             if visited.insert(succ) {
+                // SAFETY: `succ` is a live block; LLVM returns null if it has no terminator.
                 let succ_term = unsafe { LLVMGetBasicBlockTerminator(succ) };
                 stack.push((succ, succ_term, 0));
             }
@@ -160,6 +168,7 @@ fn blocks_in_rpo(function: FunctionValue<'_>) -> Vec<BasicBlock<'_>> {
     post_order
         .into_iter()
         .rev()
+        // SAFETY: Every `bb` is a non-null block of `function` reached from its entry.
         .map(|bb| unsafe { BasicBlock::new(bb).expect("valid basic block") })
         .collect()
 }
@@ -229,6 +238,7 @@ pub(super) fn may_wrap(
     if width == 0 || width > MAX_WIDTH {
         return (true, true);
     }
+    // SAFETY: Callers pass an `add`/`sub`/`mul`/`shl`; the verifier gives it two operands.
     let (lhs, rhs) = unsafe { (LLVMGetOperand(value, 0), LLVMGetOperand(value, 1)) };
     let mut analysis = Ranges {
         loop_headers,
@@ -240,6 +250,7 @@ pub(super) fn may_wrap(
     if a.is_empty() || b.is_empty() {
         return (true, true);
     }
+    // SAFETY: `value` is an instruction.
     let exact = match unsafe { LLVMGetInstructionOpcode(value) } {
         LLVMOpcode::LLVMAdd => Range::add(a, b, width),
         LLVMOpcode::LLVMSub => Range::sub(a, b, width),
@@ -284,6 +295,7 @@ pub(super) fn pointer_slots(global: GlobalValue<'_>, target: &TargetData) -> Opt
     if !array.get_element_type().is_int_type()
         || array.get_element_type().into_int_type().get_bit_width() != 8
         || bytes % size != 0
+        // SAFETY: `LLVMIsNull` accepts any value; `init` is a global's initializer constant.
         || unsafe { LLVMIsNull(init.as_value_ref()) } == 0
     {
         return None;
@@ -301,11 +313,16 @@ fn pointer_only_accesses(
     size: u64,
     accessed: &mut bool,
 ) -> bool {
+    // SAFETY: `value` is a live value; LLVM returns null if it has no uses.
     let mut next = unsafe { LLVMGetFirstUse(value) };
     while !next.is_null() {
+        // SAFETY: `next` is a non-null use of `value`.
         let user = unsafe { LLVMGetUser(next) };
+        // SAFETY: `next` is a non-null use; LLVM returns null after the last.
         next = unsafe { LLVMGetNextUse(next) };
+        // SAFETY: Called with 0/1 on a store (two operands) and 0 on a GEP (pointer operand).
         let operand = |i| unsafe { LLVMGetOperand(user, i) };
+        // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
         let ok = if !unsafe { LLVMIsALoadInst(user) }.is_null() {
             *accessed = true;
             is_pointer(user)
@@ -328,17 +345,22 @@ fn pointer_only_accesses(
 /// Whether `typ` is a scalable vector or a (nested) array of them. GEPs cannot index structs
 /// containing scalable vectors, so arrays are the only other way to reach one.
 pub(super) fn contains_scalable_vector(mut typ: LLVMTypeRef) -> bool {
+    // SAFETY: `typ` is a live type; `LLVMGetTypeKind` accepts any type.
     while unsafe { LLVMGetTypeKind(typ) } == LLVMTypeKind::LLVMArrayTypeKind {
+        // SAFETY: `typ` is an array type.
         typ = unsafe { LLVMGetElementType(typ) };
     }
+    // SAFETY: `typ` is a live type; `LLVMGetTypeKind` accepts any type.
     (unsafe { LLVMGetTypeKind(typ) }) == LLVMTypeKind::LLVMScalableVectorTypeKind
 }
 
 fn is_pointer(value: LLVMValueRef) -> bool {
+    // SAFETY: `value` is a live value; both calls accept any value or type.
     (unsafe { LLVMGetTypeKind(LLVMTypeOf(value)) }) == LLVMTypeKind::LLVMPointerTypeKind
 }
 
 fn is_gep(value: LLVMValueRef) -> bool {
+    // SAFETY: `LLVMIsA*` accept any value; `LLVMGetConstOpcode` runs only on a `ConstantExpr`.
     !unsafe { LLVMIsAGetElementPtrInst(value) }.is_null()
         || (!unsafe { LLVMIsAConstantExpr(value) }.is_null()
             && unsafe { LLVMGetConstOpcode(value) } == LLVMOpcode::LLVMGetElementPtr)
@@ -348,6 +370,7 @@ fn is_gep(value: LLVMValueRef) -> bool {
 /// variable index scales by a multiple of it. Only the offset modulo `size` is tracked.
 fn gep_keeps_multiple(gep: LLVMValueRef, target: &TargetData, size: u64) -> bool {
     let td = target.as_mut_ptr();
+    // SAFETY: Callers pass a GEP instruction or constant expression (`is_gep`).
     let mut typ = unsafe { LLVMGetGEPSourceElementType(gep) };
     // LLVM aborts on the size of a scalable vector; every type below is nested in `typ`.
     if contains_scalable_vector(typ) {
@@ -355,24 +378,34 @@ fn gep_keeps_multiple(gep: LLVMValueRef, target: &TargetData, size: u64) -> bool
     }
     let size = i128::from(size);
     let mut offset: i128 = 0;
+    // SAFETY: `gep` is a live `User`.
     for i in 1..unsafe { LLVMGetNumOperands(gep) } as u32 {
+        // SAFETY: `i` < the operand count of `gep`.
         let index = unsafe { LLVMGetOperand(gep, i) };
         // Wider constants would not fit `LLVMConstIntGetSExtValue`; treat them as variable.
+        // SAFETY: Type width and value are read only from a `ConstantInt`, the value at <= 64 bits.
         let constant = (!unsafe { LLVMIsAConstantInt(index) }.is_null()
             && unsafe { LLVMGetIntTypeWidth(LLVMTypeOf(index)) } <= 64)
             .then(|| i128::from(unsafe { LLVMConstIntGetSExtValue(index) }));
         let stride = if i == 1 {
+            // SAFETY: The verifier requires a sized source type; it holds no scalable vector.
             unsafe { LLVMABISizeOfType(td, typ) }
         } else {
+            // SAFETY: `typ` is a live type; `LLVMGetTypeKind` accepts any type.
             match unsafe { LLVMGetTypeKind(typ) } {
                 LLVMTypeKind::LLVMArrayTypeKind => {
+                    // SAFETY: `typ` is an array type.
                     typ = unsafe { LLVMGetElementType(typ) };
+                    // SAFETY: An element of a sized array is sized and not a scalable vector.
                     unsafe { LLVMABISizeOfType(td, typ) }
                 }
                 LLVMTypeKind::LLVMStructTypeKind => {
                     let Some(field) = constant else { return false };
+                    // SAFETY: The verifier requires struct indices to be in-range i32 constants,
+                    // and a sized struct; `field` is such an index.
                     let field_offset = unsafe { LLVMOffsetOfElement(td, typ, field as u32) };
                     offset = (offset + i128::from(field_offset)) % size;
+                    // SAFETY: `typ` is a struct type, and `field` < its element count (as above).
                     typ = unsafe { LLVMStructGetTypeAtIndex(typ, field as u32) };
                     continue;
                 }
@@ -686,10 +719,14 @@ impl Ranges<'_> {
                 acc.join(lane.map_or(full, |lane| constant_range(lane, width)))
             });
         }
+        // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
         if depth == 0 || unsafe { LLVMIsAInstruction(value) }.is_null() {
             return full;
         }
+        // SAFETY: Each call site passes an index below the operand count the verifier fixes for
+        // `opcode` (a min/max intrinsic call has two arguments).
         let operand_ref = |i| unsafe { LLVMGetOperand(value, i) };
+        // SAFETY: `value` is an instruction (checked above).
         let opcode = unsafe { LLVMGetInstructionOpcode(value) };
         if opcode == LLVMOpcode::LLVMPHI {
             return self.phi(value, depth);
@@ -821,6 +858,7 @@ impl Ranges<'_> {
         }
         if !self
             .loop_headers
+            // SAFETY: `value` is a `phi` instruction, so it has a parent block.
             .contains(&unsafe { LLVMGetInstructionParent(value) })
         {
             return self.join_incoming(value, depth);
@@ -842,7 +880,9 @@ impl Ranges<'_> {
     }
 
     fn join_incoming(&mut self, phi: LLVMValueRef, depth: u32) -> Range {
+        // SAFETY: `phi` is a `phi` instruction.
         (0..unsafe { LLVMCountIncoming(phi) }).fold(Range::EMPTY, |acc, i| {
+            // SAFETY: `phi` is a `phi` instruction, and `i` < its incoming count.
             acc.join(self.of(unsafe { LLVMGetIncomingValue(phi, i) }, depth - 1))
         })
     }
@@ -850,6 +890,7 @@ impl Ranges<'_> {
 
 /// The exact range of a constant lane.
 fn constant_range(lane: LLVMValueRef, width: u32) -> Range {
+    // SAFETY: `lane` is a `ConstantInt` of at most 64 bits, from `constant_lanes`.
     let (zext, sext) = unsafe {
         (
             LLVMConstIntGetZExtValue(lane),
@@ -875,14 +916,18 @@ enum MinMax {
 
 /// Which of `llvm.{s,u}{min,max}` the call `value` is, if any.
 fn min_max(value: LLVMValueRef) -> Option<MinMax> {
+    // SAFETY: Callers pass a `call` instruction (a `CallBase`).
     let callee = unsafe { LLVMGetCalledValue(value) };
+    // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
     if callee.is_null() || unsafe { LLVMIsAFunction(callee) }.is_null() {
         return None;
     }
+    // SAFETY: `callee` is a function.
     let id = unsafe { LLVMGetIntrinsicID(callee) };
     if id == 0 {
         return None;
     }
+    // SAFETY: `name` points to `name.len()` bytes; LLVM takes it as a length-delimited string.
     let lookup = |name: &str| unsafe { LLVMLookupIntrinsicID(name.as_ptr().cast(), name.len()) };
     [
         ("llvm.smin", MinMax::SMin),
@@ -897,6 +942,7 @@ fn min_max(value: LLVMValueRef) -> Option<MinMax> {
 
 /// Integer width of `value`'s type, or of its lanes for a vector; 0 if it is not an integer.
 fn int_width(value: LLVMValueRef) -> u32 {
+    // SAFETY: `value` is live; element type is read only from a vector, width from an integer.
     unsafe {
         let mut typ = LLVMTypeOf(value);
         if LLVMGetTypeKind(typ) == LLVMTypeKind::LLVMVectorTypeKind {
@@ -912,6 +958,8 @@ fn int_width(value: LLVMValueRef) -> u32 {
 /// The lanes of a constant integer or integer vector, each `None` unless it is a `ConstantInt` of
 /// at most 64 bits (e.g. `poison`); `None` if `value` is not such a constant.
 fn constant_lanes(value: LLVMValueRef) -> Option<Vec<Option<LLVMValueRef>>> {
+    // SAFETY: `LLVMIsA*` accept any value; vector queries run only on fixed-vector constants,
+    // and `LLVMGetAggregateElement` gets `i` < the lane count.
     unsafe {
         let lanes = if !LLVMIsAConstantInt(value).is_null() {
             vec![value]
@@ -949,6 +997,7 @@ fn constant_lanes(value: LLVMValueRef) -> Option<Vec<Option<LLVMValueRef>>> {
 fn constant_values(value: LLVMValueRef) -> Option<Vec<u64>> {
     constant_lanes(value)?
         .into_iter()
+        // SAFETY: Each `Some` lane is a `ConstantInt` of at most 64 bits.
         .map(|lane| lane.map(|lane| unsafe { LLVMConstIntGetZExtValue(lane) }))
         .collect()
 }
@@ -1025,9 +1074,11 @@ pub(super) fn stack_save(value: BasicValueEnum<'_>) -> Option<InstructionValue<'
         next = slot_use.get_next_use();
         // `AnyValueEnum` classifies a load by its type, so test for an instruction directly.
         let user = slot_use.get_user().as_value_ref();
+        // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
         if unsafe { LLVMIsAInstruction(user) }.is_null() {
             return None;
         }
+        // SAFETY: `user` is a non-null instruction (checked above).
         let user = unsafe { InstructionValue::new(user) };
         let operand = |index| user.get_operand(index).and_then(|op| op.value());
         match user.get_opcode() {

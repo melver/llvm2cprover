@@ -123,11 +123,14 @@ pub(crate) fn generate(module: &Module<'_>, contracts: &ContractMap) -> Result<A
                     continue;
                 }
                 let raw_instruction = instruction.as_value_ref();
+                // SAFETY: `raw_instruction` is a call/invoke/callbr, i.e. a `CallBase`.
                 let raw_asm = unsafe { LLVMGetCalledValue(raw_instruction) };
+                // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
                 if unsafe { LLVMIsAInlineAsm(raw_asm) }.is_null() {
                     continue;
                 }
                 let metadata = decode_inline_asm(raw_asm)?;
+                // SAFETY: `raw_instruction` is a call/invoke/callbr, i.e. a `CallBase`.
                 let argument_count = unsafe { LLVMGetNumArgOperands(raw_instruction) };
                 if is_elided_barrier(instruction, &metadata) {
                     continue;
@@ -260,6 +263,7 @@ pub(crate) fn decode_inline_asm(asm: LLVMValueRef) -> Result<InlineAsmMetadata> 
     Ok(InlineAsmMetadata {
         asm: inline_asm_string(asm, LLVMGetInlineAsmAsmString, "template")?,
         constraints: inline_asm_string(asm, LLVMGetInlineAsmConstraintString, "constraints")?,
+        // SAFETY: Callers pass only values that passed `LLVMIsAInlineAsm`.
         dialect: match unsafe { LLVMGetInlineAsmDialect(asm) } {
             inkwell::llvm_sys::LLVMInlineAsmDialect::LLVMInlineAsmDialectATT => {
                 InlineAsmDialect::Att
@@ -268,8 +272,11 @@ pub(crate) fn decode_inline_asm(asm: LLVMValueRef) -> Result<InlineAsmMetadata> 
                 InlineAsmDialect::Intel
             }
         },
+        // SAFETY: `asm` is an `InlineAsm`, as for `dialect`.
         side_effects: unsafe { LLVMGetInlineAsmHasSideEffects(asm) != 0 },
+        // SAFETY: `asm` is an `InlineAsm`, as for `dialect`.
         align_stack: unsafe { LLVMGetInlineAsmNeedsAlignedStack(asm) != 0 },
+        // SAFETY: `asm` is an `InlineAsm`, as for `dialect`.
         can_unwind: unsafe { LLVMGetInlineAsmCanUnwind(asm) != 0 },
     })
 }
@@ -316,6 +323,7 @@ pub(crate) fn inline_asm_is_empty(asm: &str) -> bool {
 
 pub(crate) fn has_module_inline_asm(module: &Module<'_>) -> bool {
     let mut len = 0;
+    // SAFETY: `module` is borrowed, so its raw module pointer is live for the call.
     let ptr = unsafe { LLVMGetModuleInlineAsm(module.as_mut_ptr(), &mut len) };
     !ptr.is_null() && len != 0
 }
@@ -326,10 +334,12 @@ fn inline_asm_string(
     field: &str,
 ) -> Result<String> {
     let mut len = 0;
+    // SAFETY: `getter` is an `LLVMGetInlineAsm*String` accessor; callers pass an `InlineAsm`.
     let ptr = unsafe { getter(asm, &mut len) };
     if ptr.is_null() || len == 0 {
         return Ok(String::new());
     }
+    // SAFETY: LLVM returned a non-null pointer to `len` bytes owned by the live `InlineAsm`.
     std::str::from_utf8(unsafe { slice::from_raw_parts(ptr.cast::<u8>(), len) })
         .map(str::to_owned)
         .with_context(|| format!("inline-assembly {field} is not valid UTF-8"))

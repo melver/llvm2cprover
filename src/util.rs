@@ -396,21 +396,25 @@ pub fn function_location(function: FunctionValue<'_>) -> Location {
 
 fn llvm_value_location<V: AsValueRef>(value: V, function_name: Option<&str>) -> Option<Location> {
     let value = value.as_value_ref();
+    // SAFETY: Callers pass only instructions, which `LLVMGetDebugLoc*` accepts.
     let line = unsafe { LLVMGetDebugLocLine(value) };
     if line == 0 {
         return None;
     }
 
     let mut file_len = 0;
+    // SAFETY: `value` is an instruction, as above.
     let file = unsafe { LLVMGetDebugLocFilename(value, &mut file_len) };
     if file.is_null() || file_len == 0 {
         return None;
     }
 
     let mut dir_len = 0;
+    // SAFETY: `value` is an instruction, as above.
     let dir = unsafe { LLVMGetDebugLocDirectory(value, &mut dir_len) };
     // LLVM splits debug paths into directory + file. Recombine them here so downstream
     // diagnostics and GOTO locations carry one stable path string.
+    // SAFETY: LLVM returned a non-null pointer to `file_len` bytes of context-owned metadata.
     let file = unsafe {
         String::from_utf8_lossy(slice::from_raw_parts(file.cast::<u8>(), file_len as usize))
     }
@@ -418,6 +422,7 @@ fn llvm_value_location<V: AsValueRef>(value: V, function_name: Option<&str>) -> 
     let dir = if dir.is_null() || dir_len == 0 {
         String::new()
     } else {
+        // SAFETY: LLVM returned a non-null pointer to `dir_len` bytes of context-owned metadata.
         unsafe {
             String::from_utf8_lossy(slice::from_raw_parts(dir.cast::<u8>(), dir_len as usize))
         }
@@ -428,6 +433,7 @@ fn llvm_value_location<V: AsValueRef>(value: V, function_name: Option<&str>) -> 
     } else {
         format!("{dir}/{file}")
     };
+    // SAFETY: `value` is an instruction, as above.
     let col = unsafe { LLVMGetDebugLocColumn(value) };
     let col = (col != 0).then_some(u64::from(col));
 
@@ -459,14 +465,17 @@ fn fallback_function_location(function: FunctionValue<'_>) -> Location {
 
 fn module_source_file(function: FunctionValue<'_>) -> Option<String> {
     let mut len = 0;
+    // SAFETY: A function is a `GlobalValue`, as `LLVMGetGlobalParent` requires.
     let module = unsafe { LLVMGetGlobalParent(function.as_value_ref()) };
     if module.is_null() {
         return None;
     }
+    // SAFETY: `module` is the non-null parent module of the live `function`.
     let ptr = unsafe { LLVMGetSourceFileName(module, &mut len) };
     if ptr.is_null() || len == 0 {
         return None;
     }
+    // SAFETY: LLVM returned a non-null pointer to `len` bytes owned by the live module.
     let file = unsafe { slice::from_raw_parts(ptr.cast::<u8>(), len) };
     let file = String::from_utf8_lossy(file).into_owned();
     (!file.is_empty()).then_some(file)

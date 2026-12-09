@@ -87,6 +87,7 @@ impl GlobalLowerer {
         let raw = value.as_value_ref();
         let operands = self.value_operands(raw);
 
+        // SAFETY: callers check `is_constant_expr(raw)`; `LLVMGetConstOpcode` needs a ConstantExpr.
         match unsafe { LLVMGetConstOpcode(raw) } {
             LLVMOpcode::LLVMBitCast => {
                 let operand =
@@ -266,11 +267,15 @@ impl GlobalLowerer {
             // `get_constant` widens to f64, which quiets a signaling NaN: take the exact bits.
             32 => {
                 let i32_type = value.get_type().get_context().i32_type();
+                // SAFETY: `get_constant` succeeded, so `value` is a 32-bit ConstantFP; bitcasting
+                // it to `i32` is a valid same-width cast.
                 let bits =
                     unsafe { LLVMConstBitCast(value.as_value_ref(), i32_type.as_type_ref()) };
+                // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
                 if unsafe { LLVMIsAConstantInt(bits) }.is_null() {
                     return Err(self.unsupported(symbol, "expected foldable f32 constant"));
                 }
+                // SAFETY: `bits` is a ConstantInt, checked above.
                 let bits = unsafe { LLVMConstIntGetZExtValue(bits) } as u32;
                 Ok(Expr::float_constant_from_bitpattern(bits))
             }
@@ -414,6 +419,8 @@ impl GlobalLowerer {
         // aliasee so the rest of constant-pointer lowering can stay in terms of real symbols.
         let raw = super::unwrap_global_alias(value.as_value_ref());
 
+        // SAFETY: `raw` is live and non-null (the verifier requires aliasees); `FunctionValue::new`
+        // and `LLVMIsA*` check the value kind and return `None`/null on mismatch.
         let symbol_expr = if let Some(function) = unsafe { FunctionValue::new(raw) } {
             let name = function.get_name().to_string_lossy();
             // Reuse the canonical symbol table entry so the `Symbol` expression inside
@@ -426,6 +433,7 @@ impl GlobalLowerer {
                 Expr::symbol_expression(name.into_owned(), code)
             }
         } else if unsafe { !LLVMIsAGlobalVariable(raw).is_null() } {
+            // SAFETY: `raw` is a non-null GlobalVariable, checked above.
             self.global_symbol_expr(unsafe { GlobalValue::new(raw) }, lowerer, symbols)?
         } else {
             return Ok(None);
@@ -464,6 +472,7 @@ impl GlobalLowerer {
         symbols: &SymbolTable,
         location: &Location,
     ) -> std::result::Result<Expr, Diagnostic> {
+        // SAFETY: the caller checks `is_constant_expr`; `LLVMGetConstOpcode` needs a ConstantExpr.
         match unsafe { LLVMGetConstOpcode(value.as_value_ref()) } {
             LLVMOpcode::LLVMBitCast | LLVMOpcode::LLVMAddrSpaceCast => {
                 let operand = self
@@ -510,6 +519,7 @@ impl GlobalLowerer {
             .ok_or_else(|| self.unsupported(symbol, "malformed constant GEP initializer"))?;
         let (mut current, root_type) =
             self.lower_gep_root(symbol, *base, lowerer, symbols, location)?;
+        // SAFETY: callers pass a constant expression with opcode GetElementPtr, a GEPOperator.
         let src_type = unsafe { LLVMGetGEPSourceElementType(value.as_value_ref()) };
         let indexes = indexes
             .iter()
@@ -521,6 +531,8 @@ impl GlobalLowerer {
         // bytes, which take the `char *` path below. The GOTO type must match too: a pointer-slot
         // table is `[N x i8]` lowered as `void *[M]`.
         let same_root = root_type.as_type_ref() == src_type;
+        // SAFETY: `&&` checks the type kind before `LLVMGetIntTypeWidth` (integer) and
+        // `LLVMGetElementType` (array); `LLVMGetTypeKind` accepts any type.
         let array_of_src = unsafe {
             !(LLVMGetTypeKind(src_type) == LLVMTypeKind::LLVMIntegerTypeKind
                 && LLVMGetIntTypeWidth(src_type) == 8)
@@ -582,17 +594,25 @@ impl GlobalLowerer {
         }
         let mut offset = 0_i64;
         for (position, &index) in indexes.iter().enumerate() {
+            // SAFETY: `LLVMGetTypeKind` accepts any type.
             let kind = unsafe { LLVMGetTypeKind(src_type) };
             let stride = if position == 0 {
+                // SAFETY: `td` is live; the verifier guarantees a sized GEP source type, and
+                // scalable vectors were rejected above.
                 unsafe { LLVMABISizeOfType(td, src_type) }
             } else if kind == LLVMTypeKind::LLVMArrayTypeKind {
+                // SAFETY: `src_type` is an array type.
                 src_type = unsafe { LLVMGetElementType(src_type) };
+                // SAFETY: elements of a sized array are sized; `td` is live.
                 unsafe { LLVMABISizeOfType(td, src_type) }
             } else if kind == LLVMTypeKind::LLVMStructTypeKind
                 && let Ok(field) = u32::try_from(index)
             {
+                // SAFETY: `src_type` is a struct, and the verifier guarantees in-range GEP struct
+                // indices, so `field` < its element count; `td` is live.
                 let field_offset = unsafe { LLVMOffsetOfElement(td, src_type, field) };
                 offset = offset.wrapping_add(field_offset as i64);
+                // SAFETY: `field` < the element count of struct `src_type`, as above.
                 src_type = unsafe { LLVMStructGetTypeAtIndex(src_type, field) };
                 continue;
             } else {
@@ -630,13 +650,16 @@ impl GlobalLowerer {
     ) -> std::result::Result<(Expr, AnyTypeEnum<'ctx>), Diagnostic> {
         let raw = value.as_value_ref();
 
+        // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
         if unsafe { !LLVMIsAGlobalVariable(raw).is_null() } {
+            // SAFETY: `raw` is a non-null GlobalVariable, checked above.
             let global = unsafe { GlobalValue::new(raw) };
             let expr = self.global_symbol_expr(global, lowerer, symbols)?;
             return Ok((expr.with_location(*location), global.get_value_type()));
         }
 
         if is_constant_expr(value.as_value_ref()) {
+            // SAFETY: `raw` is a ConstantExpr, checked above.
             match unsafe { LLVMGetConstOpcode(raw) } {
                 LLVMOpcode::LLVMBitCast | LLVMOpcode::LLVMAddrSpaceCast => {
                     let operand =
@@ -656,6 +679,8 @@ impl GlobalLowerer {
         &self,
         value: inkwell::llvm_sys::prelude::LLVMValueRef,
     ) -> Vec<BasicValueEnum<'ctx>> {
+        // SAFETY: callers pass ConstantExprs, which are Users; `index` < the operand count, and
+        // constant-expression operands are constants of first-class (basic) type.
         (0..unsafe { LLVMGetNumOperands(value) as u32 })
             .map(|index| unsafe { BasicValueEnum::new(LLVMGetOperand(value, index)) })
             .collect()
@@ -667,10 +692,13 @@ impl GlobalLowerer {
         value: inkwell::llvm_sys::prelude::LLVMValueRef,
         index: u32,
     ) -> std::result::Result<BasicValueEnum<'ctx>, Diagnostic> {
+        // SAFETY: assumes `value` is a Constant (`LLVMGetAggregateElement` casts to one); it
+        // returns null for an out-of-range `index`.
         let elem = unsafe { LLVMGetAggregateElement(value, index) };
         if elem.is_null() {
             Err(self.unsupported(symbol, "missing aggregate element"))
         } else {
+            // SAFETY: `elem` is a non-null element of an array or vector of basic type.
             Ok(unsafe { BasicValueEnum::new(elem) })
         }
     }
@@ -695,6 +723,7 @@ impl GlobalLowerer {
 }
 
 fn is_constant_expr(value: inkwell::llvm_sys::prelude::LLVMValueRef) -> bool {
+    // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
     unsafe { !LLVMIsAConstantExpr(value).is_null() }
 }
 

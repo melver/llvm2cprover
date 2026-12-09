@@ -101,7 +101,9 @@ pub(super) fn runtime_callees(callee: &str) -> &'static [&'static str] {
 
 /// Peel `GlobalAlias` wrappers (`@a = alias ..., ptr @target`) to their aliasee.
 pub(super) fn unwrap_global_alias(mut raw: LLVMValueRef) -> LLVMValueRef {
+    // SAFETY: `raw` is non-null, and `LLVMIsA*` accepts any value and returns null on mismatch.
     while !raw.is_null() && unsafe { !LLVMIsAGlobalAlias(raw).is_null() } {
+        // SAFETY: `raw` is a `GlobalAlias`.
         raw = unsafe { LLVMAliasGetAliasee(raw) };
     }
     raw
@@ -109,7 +111,9 @@ pub(super) fn unwrap_global_alias(mut raw: LLVMValueRef) -> LLVMValueRef {
 
 /// Direct `Function` callee of a call site, following `GlobalAlias` wrappers.
 pub(super) fn direct_callee(instruction: InstructionValue<'_>) -> Option<FunctionValue<'_>> {
+    // SAFETY: Callers pass only call/invoke/callbr instructions, i.e. `CallBase`s.
     let raw = unwrap_global_alias(unsafe { LLVMGetCalledValue(instruction.as_value_ref()) });
+    // SAFETY: `FunctionValue::new` returns `None` for null or non-function values.
     unsafe { FunctionValue::new(raw) }
 }
 
@@ -486,6 +490,7 @@ fn validate_assigns_instruction(
             if instruction.get_volatile().unwrap_or(false) {
                 bail!("assigns helper `{helper}` for `{target}` contains a volatile store");
             }
+            // SAFETY: The opcode is `Store`, which `LLVMGetOrdering` accepts.
             if unsafe { LLVMGetOrdering(instruction.as_value_ref()) }
                 != LLVMAtomicOrdering::LLVMAtomicOrderingNotAtomic
             {
@@ -501,6 +506,7 @@ fn validate_assigns_instruction(
         }
         InstructionOpcode::Load => {
             if instruction.get_volatile().unwrap_or(false)
+                // SAFETY: The opcode is `Load`, which `LLVMGetOrdering` accepts.
                 || unsafe { LLVMGetOrdering(instruction.as_value_ref()) }
                     != LLVMAtomicOrdering::LLVMAtomicOrderingNotAtomic
             {
@@ -620,6 +626,7 @@ fn validate_contract_enforcement_runtime(
         Some(cone) => cone.reachable_functions.contains("free"),
         None => module.get_function("free").is_some_and(|free| {
             free.count_basic_blocks() != 0
+                // SAFETY: `LLVMGetFirstUse` accepts any value; `free` is a live function.
                 || unsafe { !LLVMGetFirstUse(free.as_value_ref()).is_null() }
         }),
     };
@@ -667,8 +674,10 @@ fn validate_contract_enforcement_call_cycle(
     while let Some(callee) = pending.pop() {
         for_each_non_alias_use(callee, |user, callee_or_alias| {
             if is_direct_call_to(user, callee_or_alias) {
+                // SAFETY: `user` is a call/invoke in some function, so it has a parent block.
                 let caller = unsafe { LLVMGetBasicBlockParent(LLVMGetInstructionParent(user)) };
                 if cone.is_some_and(|cone| {
+                    // SAFETY: `FunctionValue::new` returns `None` for null or non-function values.
                     unsafe { FunctionValue::new(caller) }.is_none_or(|function| {
                         !cone
                             .lowered_functions
@@ -739,6 +748,8 @@ fn validate_contract_replacement_uses(
 /// A direct call names the callee exactly once; a second occurrence means the address is also
 /// passed as an argument.
 fn is_direct_call_to(user: LLVMValueRef, callee: LLVMValueRef) -> bool {
+    // SAFETY: `LLVMIsA*` accepts any value; short-circuiting reaches `LLVMGetCalledValue` only
+    // for a call or invoke, which are `CallBase`s.
     unsafe {
         (!LLVMIsACallInst(user).is_null() || !LLVMIsAInvokeInst(user).is_null())
             && LLVMGetCalledValue(user) == callee
@@ -768,6 +779,7 @@ fn validate_direct_call_uses(
                 return Ok(());
             }
         }
+        // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
         if unsafe { !LLVMIsAInvokeInst(user).is_null() } {
             bail!("{}", invoke_message());
         }
@@ -786,9 +798,12 @@ fn for_each_non_alias_use(
     let mut seen = BTreeSet::from([root as usize]);
     let mut worklist = vec![root];
     while let Some(value) = worklist.pop() {
+        // SAFETY: `LLVMGetFirstUse` accepts any value; it returns null when there is no use.
         let mut usage = unsafe { LLVMGetFirstUse(value) };
         while !usage.is_null() {
+            // SAFETY: `usage` is a non-null use.
             let user = unsafe { LLVMGetUser(usage) };
+            // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
             if unsafe { !LLVMIsAGlobalAlias(user).is_null() } {
                 if seen.insert(user as usize) {
                     worklist.push(user);
@@ -796,6 +811,7 @@ fn for_each_non_alias_use(
             } else {
                 visit(user, value)?;
             }
+            // SAFETY: `usage` is a non-null use; `visit` does not modify the use list.
             usage = unsafe { LLVMGetNextUse(usage) };
         }
     }
@@ -803,22 +819,27 @@ fn for_each_non_alias_use(
 }
 
 fn enclosing_function_name(user: LLVMValueRef) -> Option<String> {
+    // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
     if unsafe { LLVMIsAInstruction(user) }.is_null() {
         return None;
     }
+    // SAFETY: `user` is an instruction.
     let block = unsafe { LLVMGetInstructionParent(user) };
     if block.is_null() {
         return None;
     }
+    // SAFETY: `block` is non-null; `FunctionValue::new` returns `None` for a non-function.
     let function = unsafe { FunctionValue::new(LLVMGetBasicBlockParent(block)) }?;
     Some(function.get_name().to_string_lossy().into_owned())
 }
 
 /// How many operands of `user` refer to `value`.
 fn self_operand_count(user: LLVMValueRef, value: LLVMValueRef) -> usize {
+    // SAFETY: Callers pass a call or invoke instruction, which is a `User`.
     let operand_count = unsafe { LLVMGetNumOperands(user) };
     debug_assert!(operand_count >= 0);
     (0..operand_count as u32)
+        // SAFETY: `index` < the operand count of the `User` `user`.
         .filter(|index| unsafe { LLVMGetOperand(user, *index) == value })
         .count()
 }
@@ -897,6 +918,8 @@ fn run_passes(module: &Module<'_>, passes: &str, verify: bool) -> Result<()> {
     let options = PassBuilderOptions::create();
     options.set_verify_each(verify);
     let pipeline = CString::new(passes).context("--pre-passes contains a NUL byte")?;
+    // SAFETY: `module` and `options` are live, `pipeline` is NUL-terminated, and LLVM accepts a
+    // null target machine.
     let error = unsafe {
         LLVMRunPasses(
             module.as_mut_ptr(),
@@ -906,10 +929,13 @@ fn run_passes(module: &Module<'_>, passes: &str, verify: bool) -> Result<()> {
         )
     };
     if !error.is_null() {
+        // SAFETY: `error` is a non-null, not yet consumed `LLVMErrorRef`; this consumes it.
         let message = unsafe { LLVMGetErrorMessage(error) };
+        // SAFETY: `message` is a NUL-terminated string, live until disposed below.
         let text = unsafe { CStr::from_ptr(message) }
             .to_string_lossy()
             .into_owned();
+        // SAFETY: `message` came from `LLVMGetErrorMessage` and is disposed exactly once.
         unsafe { LLVMDisposeErrorMessage(message) };
         bail!("--pre-passes `{passes}` failed: {text}");
     }

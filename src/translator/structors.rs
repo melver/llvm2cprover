@@ -55,6 +55,7 @@ pub(super) fn lower_global_ctors(module: &Module<'_>, prefix: &str) -> Result<Op
                 };
                 ctors.push(((1, priority), ctor));
             }
+            // SAFETY: `structors` rejected any use of `global`, and it is not used after this.
             unsafe { global.delete() };
             continue;
         }
@@ -115,6 +116,7 @@ pub(super) fn check_global_dtors(
         if !structors(global)?.is_empty() {
             dropped.push("llvm.global_dtors");
         }
+        // SAFETY: `structors` rejected any use of `global`, and it is not used after this.
         unsafe { global.delete() };
     }
     if module
@@ -185,8 +187,10 @@ fn section_entries(global: GlobalValue<'_>) -> Result<Vec<FunctionValue<'_>>> {
         )));
     };
     let uses = |value| {
+        // SAFETY: `value` is a live value; `LLVMGetFirstUse` returns null when it has no uses.
         let mut next = unsafe { LLVMGetFirstUse(value) };
         std::iter::from_fn(move || {
+            // SAFETY: `next` is a non-null use, checked by `then`.
             (!next.is_null()).then(|| unsafe {
                 let user = LLVMGetUser(next);
                 next = LLVMGetNextUse(next);
@@ -195,6 +199,8 @@ fn section_entries(global: GlobalValue<'_>) -> Result<Vec<FunctionValue<'_>>> {
         })
     };
     let is_used_list = |user: LLVMValueRef| {
+        // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch; `GlobalValue::new`
+        // runs only once `user` is known to be a GlobalVariable.
         !unsafe { LLVMIsAGlobalVariable(user) }.is_null()
             && matches!(
                 unsafe { GlobalValue::new(user) }.get_name().to_bytes(),
@@ -202,6 +208,7 @@ fn section_entries(global: GlobalValue<'_>) -> Result<Vec<FunctionValue<'_>>> {
             )
     };
     let listed = uses(global.as_value_ref()).all(|array| {
+        // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
         !unsafe { LLVMIsAConstantArray(array) }.is_null() && uses(array).all(is_used_list)
     });
     if !listed {
@@ -209,12 +216,15 @@ fn section_entries(global: GlobalValue<'_>) -> Result<Vec<FunctionValue<'_>>> {
             "unsupported use of init section global {name}"
         )));
     }
+    // SAFETY: `init` is a live constant; `LLVMTypeOf`/`LLVMGetTypeKind` accept any value/type.
     let entries = match unsafe { LLVMGetTypeKind(LLVMTypeOf(init)) } {
         LLVMTypeKind::LLVMPointerTypeKind => vec![init],
         LLVMTypeKind::LLVMArrayTypeKind => {
+            // SAFETY: `init` has array type, checked by the match.
             let len = unsafe { LLVMGetArrayLength2(LLVMTypeOf(init)) };
             let len = u32::try_from(len).map_err(|_| anyhow!("malformed {name}"))?;
             (0..len)
+                // SAFETY: `init` is a Constant (an initializer), and `index` < its length.
                 .map(|index| unsafe { LLVMGetAggregateElement(init, index) })
                 .collect()
         }
@@ -223,6 +233,8 @@ fn section_entries(global: GlobalValue<'_>) -> Result<Vec<FunctionValue<'_>>> {
     entries
         .into_iter()
         .map(|entry| {
+            // SAFETY: `entry` is live or null; `FunctionValue::new` returns `None` for null or a
+            // non-Function.
             let function = unsafe { FunctionValue::new(unwrap_global_alias(entry)) };
             function.filter(|f| f.count_params() == 0).ok_or_else(|| {
                 unsupported(format!(
@@ -241,23 +253,32 @@ fn structors(global: GlobalValue<'_>) -> Result<Vec<(u64, FunctionValue<'_>)>> {
     let Some(array) = global.get_initializer().map(|array| array.as_value_ref()) else {
         bail!("malformed {name}");
     };
+    // SAFETY: `global` is a live value; `LLVMGetFirstUse` returns null when it has no uses.
     if !unsafe { LLVMGetFirstUse(global.as_value_ref()) }.is_null() {
         return Err(unsupported(format!("unsupported use of {name}")));
     }
     let mut structors = Vec::new();
+    // SAFETY: the verifier requires appending linkage, hence array type, for an initialized
+    // structor array.
     let len = unsafe { LLVMGetArrayLength2(LLVMTypeOf(array)) };
     let len = u32::try_from(len).map_err(|_| anyhow!("malformed {name}"))?;
     for index in 0..len {
         // The verifier guarantees `{ i32, ptr, ptr }` entries; the priority may be non-constant.
+        // SAFETY: `array` is a Constant and `index` < its length; constant aggregate elements
+        // in range are non-null.
         let entry = unsafe { LLVMGetAggregateElement(array, index) };
+        // SAFETY: `entry` is a `{ i32, ptr, ptr }` constant, so field 0 is a non-null `i32`.
         let priority = unsafe { IntValue::new(LLVMGetAggregateElement(entry, 0)) };
+        // SAFETY: `entry` is a constant struct with a field 1.
         let function = unsafe { LLVMGetAggregateElement(entry, 1) };
         let Some(priority) = priority.get_zero_extended_constant() else {
             bail!("malformed {name} entry {index}");
         };
+        // SAFETY: `function` is a non-null constant (field 1 of `entry`).
         if unsafe { LLVMIsNull(function) } != 0 {
             continue;
         }
+        // SAFETY: `function` is live; `FunctionValue::new` returns `None` for a non-Function.
         match unsafe { FunctionValue::new(unwrap_global_alias(function)) } {
             Some(function) if function.count_params() == 0 => structors.push((priority, function)),
             _ => {

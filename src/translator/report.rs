@@ -259,6 +259,7 @@ fn is_unresolved_function(symbols: &SymbolTable, name: &str) -> bool {
 }
 
 fn is_referenced(function: FunctionValue<'_>) -> bool {
+    // SAFETY: `function` is a live value; `LLVMGetFirstUse` returns null when it has no uses.
     unsafe { !LLVMGetFirstUse(function.as_value_ref()).is_null() }
 }
 

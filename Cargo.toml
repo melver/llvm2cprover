@@ -17,6 +17,7 @@ toml = "1.1.0"
 num = "0.4.3"
 
 [lints.clippy]
+undocumented_unsafe_blocks = "warn"
 too_many_arguments = "allow"
 comparison_chain = "allow"
 manual_range_contains = "allow"

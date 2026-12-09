@@ -32,6 +32,8 @@ impl ModuleSymbol<'_> {
                 // FunctionValue does not expose the common Value::set_name wrapper in inkwell.
                 // LLVMSetValueName2 updates all uses because they refer to the LLVM value, not its
                 // textual spelling.
+                // SAFETY: `value` is a live Function, and LLVM copies `name.len()` bytes from
+                // `name`, which need not be NUL-terminated.
                 unsafe {
                     inkwell::llvm_sys::core::LLVMSetValueName2(
                         value.as_value_ref(),
