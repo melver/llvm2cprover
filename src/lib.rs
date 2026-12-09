@@ -217,13 +217,16 @@ pub struct Config {
     /// DFCC pass), constructors such as `llvm.global_ctors` and `.init_array` (which ESBMC
     /// ignores), and definitions of C runtime functions that ESBMC models.
     pub esbmc: bool,
-    /// LLVM pass pipeline (`opt -passes=` syntax, e.g. `sroa`) run on the parsed module before
+    /// LLVM pass pipeline (`opt -passes=` syntax, e.g. `sroa`) run on the verified module before
     /// any other step.
     ///
     /// The result verifies the optimized module, not the input: passes may remove undefined
     /// behavior that verification would otherwise report (SROA drops out-of-bounds constant
     /// accesses to allocas) or refine `undef` to fewer behaviors.
     pub pre_passes: Option<String>,
+    /// Skip LLVM's verifier on the input, and on the output of `pre_passes`. Invalid IR is
+    /// unsupported: it may then crash, fail to translate, or translate wrongly.
+    pub no_verify: bool,
 }
 
 /// Translate one LLVM module into a `.goto` binary.

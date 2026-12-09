@@ -96,7 +96,8 @@ struct Cli {
             "unsound",
             "strict",
             "report",
-            "pre_passes"
+            "pre_passes",
+            "no_verify"
         ]
     )]
     emit_asm_manifest: bool,
@@ -121,10 +122,14 @@ struct Cli {
     #[arg(long, requires = "entry")]
     fp_groups: Option<PathBuf>,
 
-    /// Run this LLVM pass pipeline (`opt -passes=` syntax, e.g. `sroa`) first; the optimized
-    /// module is what gets verified, so passes may remove undefined behavior from it.
+    /// Run this LLVM pass pipeline (`opt -passes=` syntax, e.g. `sroa`) before lowering; the
+    /// optimized module is what gets checked, so passes may remove undefined behavior from it.
     #[arg(long, value_name = "PIPELINE")]
     pre_passes: Option<String>,
+
+    /// Skip LLVM's verifier on the input; invalid IR is unsupported and may crash.
+    #[arg(long, hide = true)]
+    no_verify: bool,
 
     /// Write the transformed LLVM module as bitcode to -o instead of GOTO.
     #[arg(
@@ -251,6 +256,7 @@ fn main() -> std::process::ExitCode {
         goto_convert: cli.goto_convert,
         esbmc: cli.esbmc,
         pre_passes: cli.pre_passes,
+        no_verify: cli.no_verify,
     };
 
     match translate(input_from_cli(cli.input), config) {

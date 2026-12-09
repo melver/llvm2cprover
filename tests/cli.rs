@@ -1243,18 +1243,25 @@ fn entry_cone_skips_undefined_mm_io_hook() {
 }
 
 #[test]
-fn rejects_defined_llvm_namespace_function() {
-    // A definition in the `llvm.` namespace fails closed instead of panicking.
+fn rejects_invalid_ir_unless_no_verify() {
+    // `%x` does not dominate its use: the verifier rejects the module before lowering.
     let input = input_file(concat!(
-        "define void @llvm.custom() {\n  ret void\n}\n",
-        "define i32 @main() {\n  call void @llvm.custom()\n  ret i32 0\n}\n",
+        "define i32 @main() {\nentry:\n  br i1 true, label %a, label %b\n",
+        "a:\n  %x = add i32 1, 2\n  br label %b\n",
+        "b:\n  %y = add i32 %x, 0\n  ret i32 0\n}\n",
     ));
-    let output = Command::new(env!("CARGO_BIN_EXE_llvm2cprover"))
-        .args(["-o", "/dev/null"])
-        .arg(&input)
-        .output()
-        .expect("failed to run llvm2cprover");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_llvm2cprover"))
+            .args(args)
+            .args(["-o", "/dev/null"])
+            .arg(&input)
+            .output()
+            .expect("failed to run llvm2cprover")
+    };
+    let verified = run(&[]);
+    let unverified = run(&["--no-verify"]);
     let _ = fs::remove_file(&input);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("reserved"));
+    assert_eq!(verified.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&verified.stderr).contains("does not dominate all uses"));
+    assert!(unverified.status.success());
 }

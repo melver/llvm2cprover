@@ -105,10 +105,16 @@ the original LLVM symbols, so one manifest serves every variant; `--entry`,
 A manifest name that is not an original symbol is used as written, so a
 manifest may also name the prefixed symbols of one specific variant.
 
+### Input verification
+
+LLVM's verifier runs before passes and lowering; invalid IR fails translation.
+The hidden `--no-verify` skips it, but invalid IR is unsupported and may crash,
+fail, or translate wrongly.
+
 ### LLVM pre-passes
 
 `--pre-passes <pipeline>` runs an LLVM pass pipeline, in `opt -passes=` syntax,
-on the parsed module before anything else, with the LLVM llvm2cprover links.
+on the verified module before anything else, with the LLVM llvm2cprover links.
 It helps where unoptimized IR defeats CBMC's constant propagation, e.g. a
 stack temporary larger than `--max-field-sensitivity-array-size` that is
 copied into an object (`sroa` removes the temporary):

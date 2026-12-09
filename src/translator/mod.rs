@@ -230,8 +230,11 @@ impl Translator {
         let bytes = read_input(&input)?;
         let context = Context::create();
         let module = parse_module(&context, &input, self.config.input_format, &bytes)?;
+        if !self.config.no_verify {
+            verify_module(&module)?;
+        }
         if let Some(passes) = self.config.pre_passes.as_deref() {
-            run_passes(&module, passes)?;
+            run_passes(&module, passes, !self.config.no_verify)?;
         }
         name_anonymous_values(&module);
         let mut contracts = contracts::load_contracts(&self.config.contracts)?;
@@ -437,6 +440,7 @@ pub fn emit_asm_manifest(
     let bytes = read_input(&input)?;
     let context = Context::create();
     let module = parse_module(&context, &input, input_format, &bytes)?;
+    verify_module(&module)?;
     name_anonymous_values(&module);
     let contracts = contracts::load_contracts(contract_paths)?;
     asm_manifest::generate(&module, &contracts)
@@ -878,13 +882,20 @@ fn name_anonymous_values(module: &Module<'_>) {
     }
 }
 
-/// Run the LLVM pass pipeline `passes` on `module` and verify the result.
+/// Fail closed on a module that LLVM's verifier rejects.
+fn verify_module(module: &Module<'_>) -> Result<()> {
+    module
+        .verify()
+        .map_err(|err| anyhow!("invalid LLVM IR: {}", err.to_string_lossy().trim_end()))
+}
+
+/// Run the LLVM pass pipeline `passes` on `module`, and verify the result if `verify`.
 ///
 /// No target machine: the pipeline gets LLVM's target-independent cost model, which suffices for
 /// the scalar and memory passes this is meant for.
-fn run_passes(module: &Module<'_>, passes: &str) -> Result<()> {
+fn run_passes(module: &Module<'_>, passes: &str, verify: bool) -> Result<()> {
     let options = PassBuilderOptions::create();
-    options.set_verify_each(true);
+    options.set_verify_each(verify);
     let pipeline = CString::new(passes).context("--pre-passes contains a NUL byte")?;
     let error = unsafe {
         LLVMRunPasses(
@@ -901,6 +912,9 @@ fn run_passes(module: &Module<'_>, passes: &str) -> Result<()> {
             .into_owned();
         unsafe { LLVMDisposeErrorMessage(message) };
         bail!("--pre-passes `{passes}` failed: {text}");
+    }
+    if !verify {
+        return Ok(());
     }
     module
         .verify()

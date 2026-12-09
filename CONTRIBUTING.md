@@ -21,6 +21,9 @@ That runs formatting checks, unit tests, the E2E suite, and clippy.
   inspect the error variant (e.g. CLI entry points and trait methods that
   terminate in user-facing output).
 - Add dependencies incrementally, only when the implementation needs them.
+- Input that LLVM's verifier rejects fails translation before lowering. Do not
+  add checks, error paths, or tests for IR that the parser or
+  `opt -passes=verify` rejects; a reproducer that needs such IR is not a bug.
 
 ## Tests
 
