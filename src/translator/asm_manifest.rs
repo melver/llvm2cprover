@@ -20,7 +20,7 @@ use inkwell::llvm_sys::core::{
 use inkwell::llvm_sys::prelude::LLVMValueRef;
 use inkwell::module::Module;
 use inkwell::types::AnyType;
-use inkwell::values::{AsValueRef, CallSiteValue, InstructionOpcode, InstructionValue};
+use inkwell::values::{AsValueRef, InstructionOpcode, InstructionValue};
 
 use serde::Serialize;
 
@@ -300,8 +300,8 @@ pub(crate) fn is_elided_barrier(
     let constraints = (metadata.constraints.split(','))
         .filter(|constraint| !constraint.starts_with('~'))
         .collect::<Vec<_>>();
-    matches!(constraints[..], [out, "0"] if out.len() > 1 && out.starts_with('=') && !out.starts_with("=*"))
-        && CallSiteValue::try_from(instruction).is_ok_and(|call| call.count_arguments() == 1)
+    // A result needs a direct output, which comes first; LLVM then guarantees one argument.
+    matches!(constraints[..], [_, "0"])
         && (instruction.get_operand(0).and_then(|op| op.value()))
             .is_some_and(|arg| arg.get_type().as_any_type_enum() == instruction.get_type())
 }
