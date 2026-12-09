@@ -3162,31 +3162,21 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 .or(dst.clone().eq(src.clone()))
                 .or(src.clone().ge(dst.clone().plus(len.clone())))
                 .or(dst.ge(src.plus(len)));
-            body.push(Stmt::assert(
-                disjoint,
-                "precondition",
-                "memcpy src/dst overlap",
-                loc,
-            ));
-            self.lower_runtime_call(
+            let overlap = Stmt::assert(disjoint, "precondition", "memcpy src/dst overlap", loc);
+            let args = &args[..3];
+            self.lower_memory_intrinsic(
                 callee_name,
                 BuiltinFn::Memmove,
-                &args[..3],
+                args,
+                Some(overlap),
                 instruction,
                 body,
             )?;
             return Ok(true);
         }
 
-        if callee_name.starts_with("llvm.memmove") || callee_name == "memmove" {
-            // Keep plain libc `memmove` on the normal builtin path; this zero-length short-circuit
-            // is only for LLVM intrinsics, where null pointers are allowed when `len == 0`.
-            if callee_name.starts_with("llvm.memmove") && self.is_zero_length_memory_intrinsic(args)
-            {
-                return Ok(true);
-            }
-            self.lower_runtime_call(
-                callee_name,
+        if callee_name == "memmove" {
+            self.lower_builtin_call(
                 BuiltinFn::Memmove,
                 args.get(0..3).unwrap_or(&[]),
                 instruction,
@@ -3195,18 +3185,24 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             return Ok(true);
         }
 
-        if callee_name.starts_with("llvm.memset") {
-            if self.is_zero_length_memory_intrinsic(args) {
+        for (prefix, builtin) in [
+            ("llvm.memmove", BuiltinFn::Memmove),
+            ("llvm.memset", BuiltinFn::Memset),
+        ] {
+            if callee_name.starts_with(prefix) {
+                if !self.is_zero_length_memory_intrinsic(args) {
+                    let args = args.get(0..3).unwrap_or(&[]);
+                    self.lower_memory_intrinsic(
+                        callee_name,
+                        builtin,
+                        args,
+                        None,
+                        instruction,
+                        body,
+                    )?;
+                }
                 return Ok(true);
             }
-            self.lower_runtime_call(
-                callee_name,
-                BuiltinFn::Memset,
-                args.get(0..3).unwrap_or(&[]),
-                instruction,
-                body,
-            )?;
-            return Ok(true);
         }
 
         if callee_name.starts_with("llvm.stacksave") {
@@ -3722,10 +3718,7 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         body: &mut Vec<Stmt>,
     ) -> Result<()> {
         let loc = self.instruction_location(instruction);
-        let Some(&target) = super::runtime_callees(callee_name)
-            .iter()
-            .find(|name| self.module_defines(name))
-        else {
+        let Some(target) = self.defined_runtime_callee(callee_name) else {
             return self.lower_builtin_call(builtin, args, instruction, body);
         };
         if target == self.function_name {
@@ -3750,6 +3743,42 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             .map(|(arg, param)| arg.clone().cast_to(param.typ().clone()))
             .collect();
         self.emit_call_result(instruction, function, args, body, loc)
+    }
+
+    /// The module's definition of a runtime function `callee_name` lowers to, if any.
+    fn defined_runtime_callee(&self, callee_name: &str) -> Option<&'static str> {
+        (super::runtime_callees(callee_name).iter().copied()).find(|name| self.module_defines(name))
+    }
+
+    /// Lower `llvm.memcpy`/`memmove`/`memset` with an optional pre-call `check`.
+    ///
+    /// A module definition runs unconditionally, matching compiled code. CBMC's C models check
+    /// their pointers even at length zero (as C17 does), whereas LLVM's intrinsics are no-ops, so
+    /// the model and `check` run only when `len != 0`.
+    fn lower_memory_intrinsic(
+        &mut self,
+        callee_name: &str,
+        builtin: BuiltinFn,
+        args: &[Expr],
+        check: Option<Stmt>,
+        instruction: InstructionValue<'ctx>,
+        body: &mut Vec<Stmt>,
+    ) -> Result<()> {
+        let loc = self.instruction_location(instruction);
+        let Some(len) = args.get(2) else {
+            return Err(self
+                .unsupported_intrinsic(callee_name, "missing length operand")
+                .with_location(loc)
+                .into());
+        };
+        let mut guarded: Vec<Stmt> = check.into_iter().collect();
+        if self.defined_runtime_callee(callee_name).is_some() {
+            push_if_nonzero(body, len, guarded, loc);
+            return self.lower_runtime_call(callee_name, builtin, args, instruction, body);
+        }
+        self.lower_builtin_call(builtin, args, instruction, &mut guarded)?;
+        push_if_nonzero(body, len, guarded, loc);
+        Ok(())
     }
 
     /// Whether the module defines `name`, which then replaces CBMC's model of it.
@@ -5903,6 +5932,22 @@ const UNLOWERED_EXPRESSION_BUILTINS: &[&str] = &[
     // Other.
     "enum_is_in_range", "equal", "typed_target",
 ];
+
+/// Emit `stmts` only when `len` is nonzero.
+fn push_if_nonzero(body: &mut Vec<Stmt>, len: &Expr, stmts: Vec<Stmt>, loc: Location) {
+    if stmts.is_empty() {
+        return;
+    }
+    match len.int_constant_value() {
+        Some(n) if n == 0.into() => {}
+        Some(_) => body.extend(stmts),
+        None => {
+            let zero = Expr::int_constant(0, len.typ().clone());
+            let block = Stmt::block(stmts, loc);
+            body.push(Stmt::if_then_else(len.clone().neq(zero), block, None, loc));
+        }
+    }
+}
 
 /// Unwinding where LLVM makes it undefined: fail, and end the path.
 fn unwind_undefined(message: &str, loc: Location) -> Stmt {
