@@ -3175,16 +3175,6 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             return Ok(true);
         }
 
-        if callee_name == "memmove" {
-            self.lower_builtin_call(
-                BuiltinFn::Memmove,
-                args.get(0..3).unwrap_or(&[]),
-                instruction,
-                body,
-            )?;
-            return Ok(true);
-        }
-
         for (prefix, builtin) in [
             ("llvm.memmove", BuiltinFn::Memmove),
             ("llvm.memset", BuiltinFn::Memset),
@@ -3778,6 +3768,10 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 .with_location(loc)
                 .into());
         }
+        // CBMC's models take a `size_t` length; a narrower one, `i1` included, zero-extends.
+        let mut args = args.to_vec();
+        args[2] = len.clone().cast_to(Type::size_t());
+        let args = &args[..];
         let mut guarded: Vec<Stmt> = check.into_iter().collect();
         if self.defined_runtime_callee(callee_name).is_some() {
             push_if_nonzero(body, len, guarded, loc);
@@ -4483,12 +4477,6 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             // CBMC models `memset` with the C ABI shape `(void *, int, size_t)`, not LLVM's
             // narrower byte-typed fill argument.
             *value = value.clone().cast_to(Type::c_int());
-        }
-        if matches!(builtin, BuiltinFn::Memmove | BuiltinFn::Memset)
-            && let Some(len) = args.get_mut(2)
-        {
-            // An intrinsic's length is an unsigned integer up to `size_t` wide, `i1` included.
-            *len = len.clone().cast_to(Type::size_t());
         }
         if matches!(builtin, BuiltinFn::Powi | BuiltinFn::Powif)
             && let Some(exponent) = args.get_mut(1)
