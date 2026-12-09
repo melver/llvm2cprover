@@ -233,12 +233,22 @@ pub(super) fn may_wrap(
     instruction: InstructionValue<'_>,
     loop_headers: &HashSet<LLVMBasicBlockRef>,
 ) -> (bool, bool) {
+    let opcode = instruction.get_opcode();
+    if !matches!(
+        opcode,
+        InstructionOpcode::Add
+            | InstructionOpcode::Sub
+            | InstructionOpcode::Mul
+            | InstructionOpcode::Shl
+    ) {
+        return (true, true);
+    }
     let value = instruction.as_value_ref();
     let width = int_width(value);
     if width == 0 || width > MAX_WIDTH {
         return (true, true);
     }
-    // SAFETY: Callers pass an `add`/`sub`/`mul`/`shl`; the verifier gives it two operands.
+    // SAFETY: `instruction` is an `add`/`sub`/`mul`/`shl`, so it has two operands.
     let (lhs, rhs) = unsafe { (LLVMGetOperand(value, 0), LLVMGetOperand(value, 1)) };
     let mut analysis = Ranges {
         loop_headers,
@@ -250,16 +260,14 @@ pub(super) fn may_wrap(
     if a.is_empty() || b.is_empty() {
         return (true, true);
     }
-    // SAFETY: `value` is an instruction.
-    let exact = match unsafe { LLVMGetInstructionOpcode(value) } {
-        LLVMOpcode::LLVMAdd => Range::add(a, b, width),
-        LLVMOpcode::LLVMSub => Range::sub(a, b, width),
-        LLVMOpcode::LLVMMul => Range::mul(a, b, width),
-        LLVMOpcode::LLVMShl => match shift_counts(rhs, width) {
+    let exact = match opcode {
+        InstructionOpcode::Add => Range::add(a, b, width),
+        InstructionOpcode::Sub => Range::sub(a, b, width),
+        InstructionOpcode::Mul => Range::mul(a, b, width),
+        _ => match shift_counts(rhs, width) {
             Some(counts) => Range::shl(a, counts, width),
             None => return (true, true),
         },
-        _ => return (true, true),
     };
     // `exact` holds the parts of the mathematically exact result that fit `width`.
     (exact.signed.is_none(), exact.unsigned.is_none())

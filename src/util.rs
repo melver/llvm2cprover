@@ -394,9 +394,12 @@ pub fn function_location(function: FunctionValue<'_>) -> Location {
     fallback_function_location(function)
 }
 
-fn llvm_value_location<V: AsValueRef>(value: V, function_name: Option<&str>) -> Option<Location> {
-    let value = value.as_value_ref();
-    // SAFETY: Callers pass only instructions, which `LLVMGetDebugLoc*` accepts.
+fn llvm_value_location(
+    instruction: InstructionValue<'_>,
+    function_name: Option<&str>,
+) -> Option<Location> {
+    let value = instruction.as_value_ref();
+    // SAFETY: `value` is an instruction, which `LLVMGetDebugLoc*` accepts.
     let line = unsafe { LLVMGetDebugLocLine(value) };
     if line == 0 {
         return None;

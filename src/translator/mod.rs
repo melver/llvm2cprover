@@ -111,7 +111,13 @@ pub(super) fn unwrap_global_alias(mut raw: LLVMValueRef) -> LLVMValueRef {
 
 /// Direct `Function` callee of a call site, following `GlobalAlias` wrappers.
 pub(super) fn direct_callee(instruction: InstructionValue<'_>) -> Option<FunctionValue<'_>> {
-    // SAFETY: Callers pass only call/invoke/callbr instructions, i.e. `CallBase`s.
+    if !matches!(
+        instruction.get_opcode(),
+        InstructionOpcode::Call | InstructionOpcode::Invoke | InstructionOpcode::CallBr
+    ) {
+        return None;
+    }
+    // SAFETY: `instruction` is a call/invoke/callbr, i.e. a `CallBase`.
     let raw = unwrap_global_alias(unsafe { LLVMGetCalledValue(instruction.as_value_ref()) });
     // SAFETY: `FunctionValue::new` returns `None` for null or non-function values.
     unsafe { FunctionValue::new(raw) }
