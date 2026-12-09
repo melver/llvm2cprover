@@ -14,7 +14,7 @@ use inkwell::llvm_sys::LLVMTypeKind;
 use inkwell::llvm_sys::core::{
     LLVMConstBitCast, LLVMConstIntGetZExtValue, LLVMGetAggregateElement, LLVMGetConstOpcode,
     LLVMGetElementType, LLVMGetGEPSourceElementType, LLVMGetIntTypeWidth, LLVMGetNumOperands,
-    LLVMGetOperand, LLVMGetTypeKind, LLVMIsAConstantExpr, LLVMIsAConstantInt,
+    LLVMGetOperand, LLVMGetTypeKind, LLVMIsAConstant, LLVMIsAConstantExpr, LLVMIsAConstantInt,
     LLVMIsAGlobalVariable, LLVMStructGetTypeAtIndex,
 };
 use inkwell::llvm_sys::prelude::LLVMTypeRef;
@@ -48,6 +48,10 @@ impl GlobalLowerer {
         symbols: &SymbolTable,
         location: &Location,
     ) -> std::result::Result<Expr, Diagnostic> {
+        // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
+        if unsafe { LLVMIsAConstant(value.as_value_ref()) }.is_null() {
+            return Err(self.unsupported(symbol, "expected constant initializer"));
+        }
         if is_constant_expr(value.as_value_ref()) {
             return self.lower_const_expr(symbol, value, typ, lowerer, symbols, location);
         }
@@ -692,8 +696,8 @@ impl GlobalLowerer {
         value: inkwell::llvm_sys::prelude::LLVMValueRef,
         index: u32,
     ) -> std::result::Result<BasicValueEnum<'ctx>, Diagnostic> {
-        // SAFETY: assumes `value` is a Constant (`LLVMGetAggregateElement` casts to one); it
-        // returns null for an out-of-range `index`.
+        // SAFETY: `lower_initializer` checked that `value` is a Constant, as
+        // `LLVMGetAggregateElement` requires; it returns null for an out-of-range `index`.
         let elem = unsafe { LLVMGetAggregateElement(value, index) };
         if elem.is_null() {
             Err(self.unsupported(symbol, "missing aggregate element"))
@@ -759,5 +763,34 @@ mod tests {
             .expect("failed to lower integer initializer");
 
         assert_eq!(expr.int_constant_value().expect("constant"), 42.into());
+    }
+
+    #[test]
+    fn rejects_non_constant_initializer() {
+        let context = Context::create();
+        let module = context.create_module("m");
+        let array = context.struct_type(&[context.i32_type().into()], false);
+        let function = module.add_function(
+            "f",
+            context.void_type().fn_type(&[array.into()], false),
+            None,
+        );
+        let value = function.get_nth_param(0).expect("parameter");
+        let mut lowerer = TypeLowerer::default();
+        let typ = Type::unsigned_int(32_u32);
+        let symbols = SymbolTable::new(crate::util::machine_model(
+            crate::MachineModel::Lp64,
+            "x86_64".to_owned(),
+            false,
+        ));
+        let result = GlobalLowerer.lower_initializer(
+            "g",
+            value,
+            &typ,
+            &mut lowerer,
+            &symbols,
+            &Location::none(),
+        );
+        assert!(result.is_err());
     }
 }
