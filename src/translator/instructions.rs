@@ -3771,6 +3771,13 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 .with_location(loc)
                 .into());
         };
+        if self.integer_width(len.typ())? > self.symbols.machine_model().pointer_width {
+            // Narrowing it to `size_t` would wrap, hiding the out-of-bounds copy it implies.
+            return Err(self
+                .unsupported_intrinsic(callee_name, "length wider than size_t")
+                .with_location(loc)
+                .into());
+        }
         let mut guarded: Vec<Stmt> = check.into_iter().collect();
         if self.defined_runtime_callee(callee_name).is_some() {
             push_if_nonzero(body, len, guarded, loc);
@@ -4476,6 +4483,12 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             // CBMC models `memset` with the C ABI shape `(void *, int, size_t)`, not LLVM's
             // narrower byte-typed fill argument.
             *value = value.clone().cast_to(Type::c_int());
+        }
+        if matches!(builtin, BuiltinFn::Memmove | BuiltinFn::Memset)
+            && let Some(len) = args.get_mut(2)
+        {
+            // An intrinsic's length is an unsigned integer up to `size_t` wide, `i1` included.
+            *len = len.clone().cast_to(Type::size_t());
         }
         if matches!(builtin, BuiltinFn::Powi | BuiltinFn::Powif)
             && let Some(exponent) = args.get_mut(1)
@@ -5941,10 +5954,15 @@ fn push_if_nonzero(body: &mut Vec<Stmt>, len: &Expr, stmts: Vec<Stmt>, loc: Loca
     match len.int_constant_value() {
         Some(n) if n == 0.into() => {}
         Some(_) => body.extend(stmts),
+        // `cast_to(bool)` is `!= 0` for a bitvector and also covers an `i1` length (`c_bool`).
         None => {
-            let zero = Expr::int_constant(0, len.typ().clone());
             let block = Stmt::block(stmts, loc);
-            body.push(Stmt::if_then_else(len.clone().neq(zero), block, None, loc));
+            body.push(Stmt::if_then_else(
+                len.clone().cast_to(Type::bool()),
+                block,
+                None,
+                loc,
+            ));
         }
     }
 }
