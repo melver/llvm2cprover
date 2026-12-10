@@ -17,4 +17,4 @@ Treat code-adjacent rustdoc and comments in `src/` as the source of truth for tr
 - Keep contract logic in compiled helper functions; manifests only map helper symbols to target functions.
 - Prefer `.ll` tests when frontend compilation would optimize away the LLVM construct under test.
 - Avoid editing `third_party/` unless the task is explicitly about vendored dependencies.
-- Before reporting or fixing a bug, check that the reproducer passes `opt -passes=verify`; invalid IR is out of scope (see `CONTRIBUTING.md`).
+- Before reporting or fixing a bug, check that the reproducer passes `opt -passes=verify -disable-output` (after `llvm-dis` for bitcode); invalid IR is out of scope (see `CONTRIBUTING.md`).

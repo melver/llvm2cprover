@@ -307,7 +307,7 @@ pub(crate) fn is_elided_barrier(
     let constraints = (metadata.constraints.split(','))
         .filter(|constraint| !constraint.starts_with('~'))
         .collect::<Vec<_>>();
-    // A result needs a direct output, which comes first; LLVM then guarantees one argument.
+    // A result needs a direct output, which comes first; valid IR then has one argument.
     matches!(constraints[..], [_, "0"])
         && (instruction.get_operand(0).and_then(|op| op.value()))
             .is_some_and(|arg| arg.get_type().as_any_type_enum() == instruction.get_type())
