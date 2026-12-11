@@ -278,6 +278,11 @@ construct. In particular:
   by code, other suffixes, `.ctors`/`.dtors`, `.init`/`.fini`, and Mach-O and
   COFF initializer sections also fail closed.
 - Unsupported LLVM intrinsics fail closed; a manifest `model` can stand in.
+- `llvm.load.relative` fails closed. For PIC and PIE targets (the default for
+  clang on Linux and for rustc), LLVM's `-O2` pipeline turns constant tables of
+  pointers, such as a `switch` returning string literals, into relative lookup
+  tables read with it. Build with `-fno-pic -fno-pie` (Rust:
+  `-C relocation-model=static`) to keep plain tables of pointers.
 - `extern_weak` globals and functions fail closed unless `--entry` prunes
   them: an unresolved one is null, but CBMC gives every symbol a non-null
   address.
