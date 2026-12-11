@@ -268,43 +268,43 @@ programs, so fuzzing covers defined behavior; the test suite covers the checks.
 Translation fails when llvm2cprover cannot preserve the semantics of an LLVM
 construct. In particular:
 
-- unmatched stateful inline assembly always fails closed; exact manifest
-  mappings can route it to compiled model functions
-- module-level inline assembly fails closed, even with `--entry`: it may run
-  code outside any call path (e.g. from `.init_array`)
+- Unmatched stateful inline assembly always fails closed; exact manifest
+  mappings can route it to compiled model functions.
+- Module-level inline assembly fails closed, even with `--entry`: it may run
+  code outside any call path (e.g. from `.init_array`).
 - `llvm.global_dtors` and ELF `.fini_array` entries fail closed: they run
   after the entry returns (`llvm.global_ctors`, `.preinit_array`, and
   `.init_array` run before it, in ELF link order); `.init_array` globals used
   by code, other suffixes, `.ctors`/`.dtors`, `.init`/`.fini`, and Mach-O and
-  COFF initializer sections also fail closed
-- unsupported LLVM intrinsics fail closed; a manifest `model` can stand in
+  COFF initializer sections also fail closed.
+- Unsupported LLVM intrinsics fail closed; a manifest `model` can stand in.
 - `extern_weak` globals and functions fail closed unless `--entry` prunes
   them: an unresolved one is null, but CBMC gives every symbol a non-null
-  address
-- fast-math flags fail closed: they make some results poison (`nnan`, `ninf`)
-  or allow results other than the IEEE one
-- memory types that lower to a different size than LLVM gives them fail
+  address.
+- Fast-math flags fail closed: they make some results poison (`nnan`, `ninf`)
+  or allow results other than the IEEE one.
+- Memory types that lower to a different size than LLVM gives them fail
   closed: `<N x i1>` (one byte per lane instead of one bit) in memory, alone or
   in a struct, and odd-width integers such as `i24` as array elements, counted
   or dynamic `alloca`s, or `getelementptr` source types (packed instead of
   LLVM's padded stride); a single such object may be smaller than LLVM's, so an
-  access to its padding is a false alarm
-- an untracked `stackrestore` fails closed, as does a dynamic `alloca` in a
-  loop that no `stacksave` before it in its block restores on every iteration
-- non-assembly `callbr`, unwind-capable inline assembly, and overlapping
-  inline-assembly mappings fail closed
-- contract replacement rejects address-taken targets, indirect uses, and
-  `invoke` call sites
-- contract enforcement rejects recursive, variadic, external, indirectly used,
-  and `invoke`-called targets
-- contract enforcement currently rejects input uses or definitions of `free`
-- void enforcement targets currently require `assigns = []`
+  access to its padding is a false alarm.
+- An untracked `stackrestore` fails closed, as does a dynamic `alloca` in a
+  loop that no `stacksave` before it in its block restores on every iteration.
+- Non-assembly `callbr`, unwind-capable inline assembly, and overlapping
+  inline-assembly mappings fail closed.
+- Contract replacement rejects address-taken targets, indirect uses, and
+  `invoke` call sites.
+- Contract enforcement rejects recursive, variadic, external, indirectly used,
+  and `invoke`-called targets.
+- Contract enforcement currently rejects input uses or definitions of `free`.
+- Void enforcement targets currently require `assigns = []`.
 - CBMC builtins that CBMC's C frontend turns into expressions fail closed,
   except `__CPROVER_same_object`, `r_ok`, `w_ok`, `rw_ok`, `OBJECT_SIZE`,
   `POINTER_OBJECT`, `POINTER_OFFSET`, `DYNAMIC_OBJECT`, and the `f` and `d`
   forms of `isnan`, `isinf`, and `isfinite`; CBMC runtime functions
   such as `__CPROVER_havoc_object` or the threading primitives stay ordinary
-  calls
+  calls.
 
 Unsound approximations are opt-in by feature: `--unsound=varargs` ignores
 `va_start`, `va_end`, and `va_copy`; `--unsound=module-asm` ignores module-level
