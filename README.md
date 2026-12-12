@@ -518,6 +518,21 @@ model = "__model_read_counter"
 Models are trusted assumptions, not contract proofs. Any model or unresolved
 helper relied upon by a translation is recorded by `--report`.
 
+Indirect calls reach a model only under `--fp-groups` (see
+[Indirect-call groups](#indirect-call-groups)); otherwise they call the target
+itself. An empty group table routes every indirect call to `read_counter`
+through its model:
+
+```toml
+# groups.toml
+[groups]
+```
+
+```sh
+llvm2cprover example.bc --entry main --contracts models.toml \
+  --fp-groups groups.toml -o example.goto
+```
+
 A model can also stand in for an LLVM intrinsic, named exactly as declared in
 the module, including any overload suffix. It takes precedence over a built-in
 lowering, and is the only directive an intrinsic accepts:

@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 The llvm2cprover Authors
+# --fp-groups file for fp_groups_model.c: no groups, so every caller sees every candidate
+
+[groups]
