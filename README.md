@@ -4,7 +4,7 @@
 textual LLVM IR into [CBMC](https://www.cprover.org/cbmc/) GOTO binaries. This
 lets LLVM-emitting languages use CBMC as a bounded model checking backend.
 Unsupported LLVM features produce translation errors; a small set of
-intentionally unsound fallbacks are available as an opt-in feature.
+intentionally unsound fallbacks is available as an opt-in.
 
 ## Quick start
 
@@ -114,10 +114,12 @@ fail, or translate wrongly.
 ### LLVM pre-passes
 
 `--pre-passes <pipeline>` runs an LLVM pass pipeline, in `opt -passes=` syntax,
-on the verified module before anything else, with the LLVM llvm2cprover links.
-It helps where unoptimized IR defeats CBMC's constant propagation, e.g. a
-stack temporary larger than `--max-field-sensitivity-array-size` that is
-copied into an object (`sroa` removes the temporary):
+on the verified module before anything else, using the LLVM llvm2cprover links
+against.
+
+This can help where unoptimized IR defeats CBMC's constant propagation, e.g. a
+stack temporary larger than `--max-field-sensitivity-array-size` that is copied
+into an object (`sroa` removes the temporary):
 
 ```sh
 llvm2cprover --pre-passes sroa input.bc -o input.goto
@@ -126,7 +128,7 @@ llvm2cprover --pre-passes sroa input.bc -o input.goto
 The optimized module is what gets verified. Passes may remove undefined
 behavior that verification would otherwise report (SROA drops out-of-bounds
 constant-offset accesses to stack slots) or refine `undef`; keep pipelines
-small. An invalid pipeline is an error. The report records the pipeline.
+small. An invalid pipeline is an error; `--report` records the pipeline.
 
 ### Emitting LLVM IR
 
@@ -143,8 +145,8 @@ llvm2cprover --rename-prefix c_ --emit-llvm c.bc -o c_prefixed.bc
 
 By default, CBMC resolves an indirect call to every address-taken function with
 a compatible type. This can result in formula blow-up whenever symex cannot
-fold the pointer; e.g. when multiple equivalent implementations are linked for
-the purpose of equivalence checking. `--fp-groups FILE` (requires `--entry`)
+fold the pointer, e.g. when multiple equivalent implementations are linked for
+equivalence checking. `--fp-groups FILE` (requires `--entry`)
 has llvm2cprover emit the dispatch instead:
 
 ```toml
@@ -186,9 +188,6 @@ the [LLVM Language Reference](https://llvm.org/docs/LangRef.html) for the
 module's target and data layout; where CBMC's C frontend reads the same source
 differently, LLVM semantics win.
 
-Undefined functions outside CBMC's built-in library return nondet values and
-have no other effect; `--report` lists them.
-
 A module's definition of a C runtime function replaces the model CBMC or
 llvm2cprover would use, as linking it would, and must keep the model's
 signature. Calls then run the definition: this covers `__assert_fail`, the
@@ -213,17 +212,9 @@ Undefined behavior follows LLVM's split:
   by `poison` (such as branching on it) goes unreported. `undef` and `poison`
   global initializers lower to zero, matching LLVM codegen. A violated `nsw`,
   `nuw`, `exact`, `disjoint`, `nneg`, or `samesign` flag makes the result
-  `poison`. `icmp samesign` on pointers fails closed. `--strict=poison-flags`
-  instead computes the plain result and asserts `exact`, `disjoint`, `nneg`,
-  `trunc nuw`/`nsw`, and `samesign` (property class `poison`), leaving
-  `nsw`/`nuw` on `add`, `sub`, `mul`, and `shl` as `poison`. That is stricter
-  than LLVM, where a violated flag is undefined behavior only once its `poison`
-  is used (a speculated instruction discarded by a `select` is defined), but it
-  avoids free nondet values that can slow down the solver, e.g. as memory
-  indices. `--unsound=poison-flags` ignores every poison-generating flag
-  (including `nsw`/`nuw` on arithmetic) and uses the plain result, which LLVM
-  need not preserve for a violated flag; `--strict=poison-flags` contradicts it
-  and is rejected.
+  `poison`; `--strict=poison-flags` and `--unsound=poison-flags` change that
+  (see [Soundness and limitations](#soundness-and-limitations)).
+  `icmp samesign` on pointers fails closed.
 - Attributes and metadata (`noalias`, `nonnull`, `align`, `!range`, ...) are
   ignored, so the undefined behavior or `poison` they imply goes unreported.
 
@@ -307,24 +298,30 @@ construct. In particular:
 - CBMC builtins that CBMC's C frontend turns into expressions fail closed,
   except `__CPROVER_same_object`, `r_ok`, `w_ok`, `rw_ok`, `OBJECT_SIZE`,
   `POINTER_OBJECT`, `POINTER_OFFSET`, `DYNAMIC_OBJECT`, and the `f` and `d`
-  forms of `isnan`, `isinf`, and `isfinite`; CBMC runtime functions
-  such as `__CPROVER_havoc_object` or the threading primitives stay ordinary
-  calls.
+  forms of `isnan`, `isinf`, and `isfinite`.
 
 Unsound approximations are opt-in by feature: `--unsound=varargs` ignores
 `va_start`, `va_end`, and `va_copy`; `--unsound=module-asm` ignores module-level
 inline assembly; `--unsound=global-dtors` ignores `llvm.global_dtors` and
 `.fini_array`; `--unsound=extern-weak` assumes `extern_weak` symbols are linked;
 `--unsound=fast-math` ignores fast-math flags and verifies the IEEE result;
-`--unsound=poison-flags` ignores poison-generating flags (reported once per
-function in which one could yield `poison`). Bare `--unsound` enables all
-available approximations and prints a warning; automation should use explicit
-selectors. Every approximation actually taken is included in `--report` output.
+`--unsound=poison-flags` ignores every poison-generating flag, including
+`nsw`/`nuw` on arithmetic, and uses the plain result, which LLVM need not
+preserve for a violated flag (reported once per function in which one could
+yield `poison`). Bare `--unsound` enables all available approximations and
+prints a warning; automation should use explicit selectors. Every approximation
+actually taken is included in `--report` output.
 
 Stricter-than-LLVM checks are opt-in by feature as well; they may raise false
 alarms but never hide undefined behavior, so `--report` does not list them.
-`--strict=poison-flags` asserts `exact`, `disjoint`, `nneg`, `trunc nuw`/`nsw`,
-and `samesign` instead of producing `poison` (see [Semantics](#semantics)).
+`--strict=poison-flags` computes the plain result and asserts `exact`,
+`disjoint`, `nneg`, `trunc nuw`/`nsw`, and `samesign` (property class
+`poison`), leaving `nsw`/`nuw` on `add`, `sub`, `mul`, and `shl` as `poison`.
+That is stricter than LLVM, where a violated flag is undefined behavior only
+once its `poison` is used (a speculated instruction discarded by a `select` is
+defined), but it avoids free nondet values that slow down the solver, e.g. as
+memory indices. It contradicts `--unsound=poison-flags`, so the two are
+rejected together.
 
 ## Contracts
 
@@ -346,7 +343,7 @@ obligation that checks the abstraction against the preserved implementation. A
 trusted `model` is not discharged by either mechanism.
 
 Ordinary instrumentation assumes `requires`, so a violating call ends the
-caller's path silently, and instruments direct calls only, so an indirect call
+caller's path silently. It instruments direct calls only, so an indirect call
 runs the target without `requires` and `ensures`. Replacement checks callers;
 replacement, enforcement, and `--fp-groups` reject indirectly called targets.
 
@@ -424,7 +421,7 @@ Helpers receive the target's fixed parameters in their original order:
 - each `assigns(parameters...) -> pointer to one writable object`
 
 The snapshot is captured after `requires` and before the target, model, or
-replacement frame havoc.  When present, it is passed to `ensures` after the
+replacement frame havoc. When present, it is passed to `ensures` after the
 target parameters and before the non-void target result. A `snapshot` without
 `ensures` is rejected, because the captured value would have no consumer.
 
@@ -630,10 +627,8 @@ LLVM IR / bitcode
   -> CBMC
 ```
 
-Contract logic remains in compiled helper functions, while manifests only bind
-helper symbols to targets. Unsupported features fail at the point where
-lowering would otherwise become unsound. Explicit `--unsound=<feature>`
-selectors gate and report the small set of documented approximations.
+Unsupported features fail at the point where lowering would otherwise become
+unsound.
 
 ## References
 
