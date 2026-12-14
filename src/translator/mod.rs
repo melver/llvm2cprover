@@ -27,21 +27,22 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use cprover_bindings::goto_program::{BuiltinFn, Location, Type};
 use cprover_bindings::irep::goto_binary_serde::write_goto_binary_file_with_functions;
 use inkwell::context::Context;
-use inkwell::llvm_sys::LLVMAtomicOrdering;
 use inkwell::llvm_sys::core::{
     LLVMAliasGetAliasee, LLVMGetBasicBlockParent, LLVMGetCalledValue, LLVMGetFirstUse,
     LLVMGetInstructionParent, LLVMGetNextUse, LLVMGetNumOperands, LLVMGetOperand, LLVMGetOrdering,
-    LLVMGetUser, LLVMIsACallInst, LLVMIsAGlobalAlias, LLVMIsAInstruction, LLVMIsAInvokeInst,
+    LLVMGetTypeKind, LLVMGetUser, LLVMIsACallInst, LLVMIsAGlobalAlias, LLVMIsAInstruction,
+    LLVMIsAInvokeInst, LLVMTypeOf,
 };
 use inkwell::llvm_sys::error::{LLVMDisposeErrorMessage, LLVMGetErrorMessage};
 use inkwell::llvm_sys::prelude::LLVMValueRef;
 use inkwell::llvm_sys::transforms::pass_builder::LLVMRunPasses;
+use inkwell::llvm_sys::{LLVMAtomicOrdering, LLVMTypeKind};
 use inkwell::memory_buffer::MemoryBuffer;
 use inkwell::module::Module;
 use inkwell::passes::PassBuilderOptions;
 use inkwell::values::{
-    AsValueRef, BasicValue, BasicValueEnum, FunctionValue, InstructionOpcode, InstructionValue,
-    Operand,
+    AsValueRef, BasicValue, BasicValueEnum, CallSiteValue, FunctionValue, InstructionOpcode,
+    InstructionValue, Operand,
 };
 use serde::Serialize;
 
@@ -80,6 +81,38 @@ pub(super) fn is_reserved(name: &str) -> bool {
     name.starts_with("llvm.")
         || name.starts_with("__CPROVER_")
         || name.starts_with("__llvm2cprover_")
+}
+
+/// Declared, never defined, by an assigns helper: `__llvm2cprover_object_upto(ptr, size)` returns
+/// `ptr`, and its constant `size` sizes the frame, which typeless (`i8`) GEPs no longer convey.
+pub(crate) const OBJECT_UPTO: &str = "__llvm2cprover_object_upto";
+
+/// The nonzero constant byte size of a direct call to [`OBJECT_UPTO`]. Nothing else checks the
+/// user's declaration, so check here that it takes a pointer and a `size_t` (an integer of
+/// `pointer_width` bits) and returns a pointer.
+fn object_upto_size(instruction: InstructionValue<'_>, pointer_width: u64) -> Result<u64> {
+    let fail = |reason: &str| {
+        Diagnostic::unsupported_feature(
+            UnsupportedFeature::Intrinsic,
+            format!("`{OBJECT_UPTO}` {reason}"),
+        )
+        .with_symbol(OBJECT_UPTO.to_owned())
+    };
+    // `count_arguments`, not `get_num_operands`: operand-bundle inputs are operands too.
+    let typed = instruction.get_opcode() == InstructionOpcode::Call
+        && CallSiteValue::try_from(instruction).is_ok_and(|call| call.count_arguments() == 2)
+        && instruction.get_type().is_pointer_type()
+        && value_operand(instruction, 0).is_some_and(|ptr| ptr.is_pointer_value());
+    let Some(size) = value_operand(instruction, 1)
+        .filter(|size| typed && size.is_int_value())
+        .map(|size| size.into_int_value())
+        .filter(|size| u64::from(size.get_type().get_bit_width()) == pointer_width)
+    else {
+        return Err(fail("must be declared as `void *(void *, size_t)`").into());
+    };
+    size.get_zero_extended_constant()
+        .filter(|&size| size != 0)
+        .ok_or_else(|| fail("needs a nonzero constant size, such as `sizeof *ptr`").into())
 }
 
 /// Reserved names the input may define: CBMC's MMIO pass calls these models before each
@@ -531,7 +564,9 @@ fn validate_assigns_instruction(
             let called_name = direct_callee(instruction)
                 .map(|function| function.get_name().to_string_lossy().into_owned());
             let harmless = called_name.as_deref().is_some_and(|name| {
-                is_metadata_noop_intrinsic(name) || name.starts_with("llvm.lifetime.")
+                is_metadata_noop_intrinsic(name)
+                    || name.starts_with("llvm.lifetime.")
+                    || (instruction.get_opcode() == InstructionOpcode::Call && name == OBJECT_UPTO)
             });
             if !harmless {
                 bail!(
@@ -591,6 +626,12 @@ fn may_be_local_alloca<'ctx>(
         | InstructionOpcode::GetElementPtr => any_local(0..1),
         InstructionOpcode::Select => any_local(1..3),
         InstructionOpcode::Phi => any_local(0..instruction.get_num_operands()),
+        InstructionOpcode::Call
+            if direct_callee(instruction)
+                .is_some_and(|callee| callee.get_name().to_bytes() == OBJECT_UPTO.as_bytes()) =>
+        {
+            any_local(0..1)
+        }
         InstructionOpcode::Load => {
             let Some(address) = value_operand(instruction, 0) else {
                 return true;
@@ -616,7 +657,26 @@ fn may_be_local_alloca<'ctx>(
     }
 }
 
+/// Operand `index` of `instruction`, if it is a basic value. Inkwell panics converting a
+/// `metadata` or `token` operand, such as an operand-bundle input.
 fn value_operand(instruction: InstructionValue<'_>, index: u32) -> Option<BasicValueEnum<'_>> {
+    if index >= instruction.get_num_operands() {
+        return None;
+    }
+    // SAFETY: `index` < the operand count, so `LLVMGetOperand` returns a live operand, and
+    // `LLVMTypeOf` and `LLVMGetTypeKind` accept any value.
+    let kind = unsafe {
+        LLVMGetTypeKind(LLVMTypeOf(LLVMGetOperand(
+            instruction.as_value_ref(),
+            index,
+        )))
+    };
+    if matches!(
+        kind,
+        LLVMTypeKind::LLVMMetadataTypeKind | LLVMTypeKind::LLVMTokenTypeKind
+    ) {
+        return None;
+    }
     instruction.get_operand(index)?.value()
 }
 
@@ -764,8 +824,6 @@ fn is_direct_call_to(user: LLVMValueRef, callee: LLVMValueRef) -> bool {
 }
 
 /// Check that every use of `function` (including through `GlobalAlias` wrappers) is a direct call.
-///
-/// Shared by the replacement and enforcement pre-passes, which differ only in wording.
 fn validate_direct_call_uses(
     function: LLVMValueRef,
     name: &str,

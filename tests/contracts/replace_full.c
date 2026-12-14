@@ -9,6 +9,7 @@
 // ---
 
 extern void __CPROVER_assert(_Bool, const char*);
+extern void *__llvm2cprover_object_upto(void *, __SIZE_TYPE__);
 
 int target_body_ran;
 
@@ -27,7 +28,7 @@ _Bool contract_requires_target(int x, int* writable, int* untouched) {
 int* contract_assigns_target(int x, int* writable, int* untouched) {
   (void)x;
   (void)untouched;
-  return writable + 0;
+  return __llvm2cprover_object_upto(writable, sizeof *writable);
 }
 
 _Bool contract_ensures_target(int x, int* writable, int* untouched, int result) {

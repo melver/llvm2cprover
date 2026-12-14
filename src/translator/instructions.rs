@@ -2875,6 +2875,12 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             return Ok(true);
         }
 
+        if callee_name == super::OBJECT_UPTO {
+            super::object_upto_size(instruction, self.symbols.machine_model().pointer_width)?;
+            self.assign_result(instruction, body, args[0].clone())?;
+            return Ok(true);
+        }
+
         // Intrinsics that return their first operand unchanged: branch weights, invariant-group
         // and source annotations, a reassociation barrier, a renaming copy, and the address of a
         // thread-local global (CBMC resolves the symbol to the current thread's copy).

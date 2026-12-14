@@ -433,11 +433,24 @@ accesses, fences, memory-writing intrinsics, potentially side-effecting calls,
 and returned pointers that may point into the helper's own stack frame,
 including through local spill slots, `select`, `phi`, or `inttoptr`.
 
-LLVM uses opaque pointers, so an assigns helper's IR must retain enough
-information to recover the pointee type. In C, `return p + 0` retains the
-element type where a direct `return p` may not. The frame is exactly `*ret` at
-that type, so a `uint8_t *` covers one byte; return `&p->bytes + 0` to cover
-the whole array.
+LLVM pointers are opaque, and Clang addresses fields and array elements with
+byte (`i8`) GEPs, so the IR rarely conveys the size of the object an assigns
+helper returns. Declare, but do not define, `__llvm2cprover_object_upto(ptr,
+size)` with a `size_t` size, and return a direct call to it. The call evaluates
+to `ptr` and sizes the frame to `size` bytes, a nonzero constant such as
+`sizeof *ptr`:
+
+```c
+extern void *__llvm2cprover_object_upto(void *, __SIZE_TYPE__);
+
+int *assigns_pointee(struct S *p) {
+    return __llvm2cprover_object_upto(p->ptr, sizeof *p->ptr);
+}
+```
+
+Without `__llvm2cprover_object_upto`, the frame is `*ret` at the pointee type
+the IR conveys, as for `return &counter;`. A returned pointer with no such
+type, or only a byte type, fails closed.
 
 For an external declaration that is not selected for replacement, a nonempty
 `assigns` frame also generates a stub body that havocs the declared objects, so

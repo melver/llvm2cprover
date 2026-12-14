@@ -8,9 +8,10 @@
 // ---
 
 extern void __CPROVER_assert(_Bool, const char *);
+extern void *__llvm2cprover_object_upto(void *, __SIZE_TYPE__);
 
 void target(int *value) { *value = 0; }
-int *assigns_target(int *value) { return value + 0; }
+int *assigns_target(int *value) { return __llvm2cprover_object_upto(value, sizeof *value); }
 
 int main(void) {
     int value = 0;

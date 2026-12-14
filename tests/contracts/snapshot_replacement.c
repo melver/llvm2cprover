@@ -9,6 +9,7 @@
 // ---
 
 extern void __CPROVER_assert(_Bool, const char*);
+extern void *__llvm2cprover_object_upto(void *, __SIZE_TYPE__);
 
 int body_ran;
 
@@ -22,7 +23,7 @@ int snapshot_increment(int* counter) {
   return *counter;
 }
 
-int* assigns_increment(int* counter) { return counter + 0; }
+int* assigns_increment(int* counter) { return __llvm2cprover_object_upto(counter, sizeof *counter); }
 
 _Bool ensures_increment(int* counter, int before, int result) {
   return *counter == before + 1 && result == *counter;

@@ -1071,12 +1071,23 @@ pub(super) fn stack_save(value: BasicValueEnum<'_>) -> Option<InstructionValue<'
     if instruction.get_opcode() != InstructionOpcode::Load {
         return None;
     }
-    let slot = instruction.get_operand(0)?.value()?;
-    if slot.as_instruction_value()?.get_opcode() != InstructionOpcode::Alloca {
+    let (stored, sole) = slot_stores(instruction.get_operand(0)?.value()?);
+    let (&[save], true) = (stored.as_slice(), sole) else {
         return None;
-    }
-    // Every use must be a load from or a store to the slot, so nothing else can overwrite it.
-    let mut stored = None;
+    };
+    let save = save.as_instruction_value()?;
+    is_intrinsic_call(save, "llvm.stacksave").then_some(save)
+}
+
+/// The values stored directly to `slot`, and whether they are all it can hold: true if `slot` is
+/// an `alloca` whose every use loads from it, stores another value into it, or marks its lifetime.
+/// Then no initializer or escaped address writes it, and a load from it reads one of these values,
+/// as after `mem2reg`.
+pub(super) fn slot_stores(slot: BasicValueEnum<'_>) -> (Vec<BasicValueEnum<'_>>, bool) {
+    let mut sole = slot
+        .as_instruction_value()
+        .is_some_and(|slot| slot.get_opcode() == InstructionOpcode::Alloca);
+    let mut stored = Vec::new();
     let mut next = slot.get_first_use();
     while let Some(slot_use) = next {
         next = slot_use.get_next_use();
@@ -1084,7 +1095,8 @@ pub(super) fn stack_save(value: BasicValueEnum<'_>) -> Option<InstructionValue<'
         let user = slot_use.get_user().as_value_ref();
         // SAFETY: `LLVMIsA*` accepts any value and returns null on mismatch.
         if unsafe { LLVMIsAInstruction(user) }.is_null() {
-            return None;
+            sole = false;
+            continue;
         }
         // SAFETY: `user` is a non-null instruction (checked above).
         let user = unsafe { InstructionValue::new(user) };
@@ -1093,15 +1105,12 @@ pub(super) fn stack_save(value: BasicValueEnum<'_>) -> Option<InstructionValue<'
             InstructionOpcode::Load => {}
             InstructionOpcode::Call if is_intrinsic_call(user, "llvm.lifetime.") => {}
             InstructionOpcode::Store if operand(1) == Some(slot) && operand(0) != Some(slot) => {
-                if stored.replace(operand(0)?).is_some() {
-                    return None;
-                }
+                stored.extend(operand(0));
             }
-            _ => return None,
+            _ => sole = false,
         }
     }
-    let save = stored?.as_instruction_value()?;
-    is_intrinsic_call(save, "llvm.stacksave").then_some(save)
+    (stored, sole)
 }
 
 #[cfg(test)]
@@ -1109,9 +1118,10 @@ mod tests {
     use inkwell::context::Context;
     use inkwell::memory_buffer::MemoryBuffer;
     use inkwell::targets::TargetData;
+    use inkwell::values::AnyValue;
 
     use super::{
-        blocks_in_rpo, loop_contiguous_order, lowering_order, may_wrap, pointer_slots,
+        blocks_in_rpo, loop_contiguous_order, lowering_order, may_wrap, pointer_slots, slot_stores,
         sole_user_is_next,
     };
 
@@ -1579,5 +1589,65 @@ mod tests {
             slots("internal global [12 x i8] zeroinitializer", load),
             None
         );
+    }
+
+    #[test]
+    fn slot_stores_only_trust_unescaped_allocas() {
+        let ir = r#"
+            @g = global ptr null
+            declare void @escape(ptr)
+            declare void @llvm.lifetime.start.p0(ptr)
+
+            define void @f(ptr %p, ptr %q) {
+              %local = alloca ptr
+              call void @llvm.lifetime.start.p0(ptr %local)
+              store ptr %p, ptr %local
+              store ptr %q, ptr %local
+              %r = load ptr, ptr %local
+              %escaped = alloca ptr
+              store ptr %p, ptr %escaped
+              call void @escape(ptr %escaped)
+              %itself = alloca ptr
+              store ptr %itself, ptr %itself
+              store ptr %p, ptr @g
+              ret void
+            }
+        "#;
+        let context = Context::create();
+        let buffer = MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "test");
+        let module = context.create_module_from_ir(buffer).expect("valid IR");
+        let function = module.get_function("f").expect("@f");
+        let value = |name: &str| {
+            (function.get_basic_blocks().into_iter())
+                .flat_map(|block| block.get_instructions())
+                .find(|i| {
+                    i.get_name()
+                        .is_some_and(|n| n.to_bytes() == name.as_bytes())
+                })
+                .map(|i| i.as_any_value_enum().try_into().expect("basic value"))
+                .expect(name)
+        };
+        let names = |slot| {
+            let (stored, sole) = slot_stores(slot);
+            let mut stored: Vec<_> = stored
+                .iter()
+                .map(|v| v.get_name().to_string_lossy().into_owned())
+                .collect();
+            // Use-list order is LLVM's business.
+            stored.sort();
+            (stored, sole)
+        };
+        // Loads (which inkwell types by their value) and lifetime markers leave a slot sole.
+        assert_eq!(names(value("local")), (vec!["p".into(), "q".into()], true));
+        assert_eq!(names(value("escaped")), (vec!["p".into()], false));
+        // A slot storing its own address has escaped too, and that store is not a value it holds.
+        assert_eq!(names(value("itself")), (vec![], false));
+        // A global may hold its initializer or values stored elsewhere.
+        let global = module
+            .get_global("g")
+            .expect("@g")
+            .as_pointer_value()
+            .into();
+        assert_eq!(names(global), (vec!["p".into()], false));
     }
 }

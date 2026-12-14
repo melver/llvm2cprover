@@ -276,14 +276,33 @@ impl TypeLowerer {
         Self::note_hint(&mut self.pointer_hints, value, pointee)
     }
 
-    /// Record a recovered pointee type for one function's pointer return value.
-    pub fn note_function_return_pointee(&mut self, function: usize, pointee: Type) -> bool {
-        Self::note_hint(&mut self.function_return_hints, function, pointee)
+    /// Copy the hint of value `src`, a conflict included, into value `dst`. Copying only known
+    /// pointees would lose a conflict that `src` reaches after `dst` already took its pointee.
+    pub(super) fn join_pointer_hint(&mut self, dst: usize, src: usize) -> bool {
+        let incoming = self.pointer_hints.get(&src).cloned();
+        Self::join_hint(&mut self.pointer_hints, dst, incoming)
+    }
+
+    /// [`Self::join_pointer_hint`] from the return hint of `function`.
+    pub(super) fn join_pointer_hint_from_return(&mut self, dst: usize, function: usize) -> bool {
+        let incoming = self.function_return_hints.get(&function).cloned();
+        Self::join_hint(&mut self.pointer_hints, dst, incoming)
+    }
+
+    /// [`Self::join_pointer_hint`] into the return hint of `function`.
+    pub(super) fn join_function_return_hint(&mut self, function: usize, src: usize) -> bool {
+        let incoming = self.pointer_hints.get(&src).cloned();
+        Self::join_hint(&mut self.function_return_hints, function, incoming)
     }
 
     /// Return the recovered pointee type for one LLVM value, if it is not ambiguous.
     pub fn pointer_pointee(&self, value: usize) -> Option<Type> {
         self.pointer_hints.get(&value).and_then(Self::known_hint)
+    }
+
+    /// Whether `value` has a hint to propagate: a known pointee or a conflict.
+    pub(super) fn has_pointer_hint(&self, value: usize) -> bool {
+        self.pointer_hints.contains_key(&value)
     }
 
     /// Return the recovered pointee type for one function's pointer return, if known.
@@ -487,6 +506,21 @@ impl TypeLowerer {
                 *slot = PointerHint::Conflict;
                 true
             }
+        }
+    }
+
+    fn join_hint(
+        hints: &mut HashMap<usize, PointerHint>,
+        key: usize,
+        incoming: Option<PointerHint>,
+    ) -> bool {
+        match incoming {
+            None => false,
+            Some(PointerHint::Known(pointee)) => Self::note_hint(hints, key, pointee),
+            Some(PointerHint::Conflict) => !matches!(
+                hints.insert(key, PointerHint::Conflict),
+                Some(PointerHint::Conflict)
+            ),
         }
     }
 

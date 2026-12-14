@@ -173,6 +173,17 @@ impl SymbolBuilder {
             {
                 bail!("definition of `{name}` enters a reserved runtime or intrinsic namespace");
             }
+            if name == super::OBJECT_UPTO {
+                // Calls lower to their first argument, so no symbol exists to take the address of.
+                super::validate_direct_call_uses(
+                    function.as_value_ref(),
+                    &name,
+                    cone,
+                    || format!("`{name}` does not support invoke"),
+                    || format!("`{name}` can only be called directly"),
+                )?;
+                continue;
+            }
             let seeded = symbols
                 .lookup(name.as_str())
                 .map(|seeded| seeded.typ.clone());
@@ -466,28 +477,29 @@ impl SymbolBuilder {
             return Ok(false);
         };
         let mut changed = self.note_value_pointee(slot, pointee);
-        // A pointer reloaded from memory points to what was stored there, e.g. through an `-O0`
-        // stack slot, so each pointer stored to the same slot gets the reloaded pointee.
-        let Some(reloaded) = self
-            .lowerer
-            .pointer_pointee(instruction.as_value_ref() as usize)
-        else {
+        if !instruction.get_type().is_pointer_type() {
             return Ok(changed);
-        };
-        let mut next = slot.get_first_use();
-        while let Some(slot_use) = next {
-            next = slot_use.get_next_use();
-            let user = slot_use.get_user();
-            if !user.is_instruction_value() {
-                continue;
+        }
+        // A pointer reloaded from memory points to what was stored there, e.g. through an `-O0`
+        // stack slot, so each pointer stored to the same slot gets the reloaded pointee. The
+        // reloaded pointer gets the stored pointees only if they are all the slot can hold.
+        let load = instruction.as_value_ref() as usize;
+        let is_alloca = slot
+            .as_instruction_value()
+            .is_some_and(|slot| slot.get_opcode() == InstructionOpcode::Alloca);
+        if !is_alloca && !self.lowerer.has_pointer_hint(load) {
+            // Only the backward direction applies, and there is nothing to propagate.
+            return Ok(changed);
+        }
+        let (stored, sole) = analysis::slot_stores(slot);
+        // A non-pointer store, as through a union, can put other bytes in the slot.
+        let sole = sole && stored.iter().all(|value| value.is_pointer_value());
+        for value in stored.into_iter().filter(|value| value.is_pointer_value()) {
+            let value = value.as_value_ref() as usize;
+            if sole {
+                changed |= self.lowerer.join_pointer_hint(load, value);
             }
-            let store = user.into_instruction_value();
-            if store.get_opcode() == InstructionOpcode::Store
-                && self.pointer_operand(store, 1) == Some(slot)
-                && let Some(stored) = self.pointer_operand(store, 0)
-            {
-                changed |= self.note_value_pointee(stored, reloaded.clone());
-            }
+            changed |= self.lowerer.join_pointer_hint(value, load);
         }
         Ok(changed)
     }
@@ -525,8 +537,12 @@ impl SymbolBuilder {
     ) -> Result<bool> {
         Ok(self
             .operand_value(instruction, operand_index)
-            .and_then(|value| self.lowerer.pointer_pointee(value.as_value_ref() as usize))
-            .is_some_and(|pointee| self.note_instruction_pointee(instruction, pointee)))
+            .is_some_and(|value| {
+                self.lowerer.join_pointer_hint(
+                    instruction.as_value_ref() as usize,
+                    value.as_value_ref() as usize,
+                )
+            }))
     }
 
     fn collect_select_hint<'ctx>(&mut self, instruction: InstructionValue<'ctx>) -> Result<bool> {
@@ -552,12 +568,10 @@ impl SymbolBuilder {
         })?;
         let mut changed = false;
         for (incoming, _) in phi.get_incomings() {
-            if let Some(pointee) = self
-                .lowerer
-                .pointer_pointee(incoming.as_value_ref() as usize)
-            {
-                changed |= self.note_instruction_pointee(instruction, pointee);
-            }
+            changed |= self.lowerer.join_pointer_hint(
+                instruction.as_value_ref() as usize,
+                incoming.as_value_ref() as usize,
+            );
         }
         Ok(changed)
     }
@@ -575,11 +589,19 @@ impl SymbolBuilder {
             )
             .with_symbol(function_name)
         })?;
-        let Some(callee) =
-            super::direct_callee(instruction).filter(|callee| callee.count_basic_blocks() != 0)
-        else {
+        let Some(callee) = super::direct_callee(instruction) else {
             return Ok(false);
         };
+        if callee.get_name().to_bytes() == super::OBJECT_UPTO.as_bytes() {
+            let pointer_width =
+                u64::from(self.lowerer.target_data().get_pointer_byte_size(None)) * 8;
+            let size = super::object_upto_size(instruction, pointer_width)?;
+            let pointee = Type::array_of(Type::unsigned_int(8_u32), size);
+            return Ok(self.note_instruction_pointee(instruction, pointee));
+        }
+        if callee.count_basic_blocks() == 0 {
+            return Ok(false);
+        }
 
         let mut changed = false;
         for index in 0..call.count_arguments() {
@@ -589,18 +611,16 @@ impl SymbolBuilder {
             let Some(param) = callee.get_nth_param(index) else {
                 break;
             };
-            let Some(pointee) = self.lowerer.pointer_pointee(param.as_value_ref() as usize) else {
-                continue;
-            };
-            changed |= self.note_value_pointee(arg, pointee);
+            changed |= self
+                .lowerer
+                .join_pointer_hint(arg.as_value_ref() as usize, param.as_value_ref() as usize);
         }
 
-        if instruction.get_type().is_pointer_type()
-            && let Some(pointee) = self
-                .lowerer
-                .function_return_pointee(callee.as_value_ref() as usize)
-        {
-            changed |= self.note_instruction_pointee(instruction, pointee);
+        if instruction.get_type().is_pointer_type() {
+            changed |= self.lowerer.join_pointer_hint_from_return(
+                instruction.as_value_ref() as usize,
+                callee.as_value_ref() as usize,
+            );
         }
 
         Ok(changed)
@@ -621,12 +641,10 @@ impl SymbolBuilder {
         let Some(value) = self.operand_value(instruction, 0) else {
             return Ok(false);
         };
-        let Some(pointee) = self.lowerer.pointer_pointee(value.as_value_ref() as usize) else {
-            return Ok(false);
-        };
-        Ok(self
-            .lowerer
-            .note_function_return_pointee(function.as_value_ref() as usize, pointee))
+        Ok(self.lowerer.join_function_return_hint(
+            function.as_value_ref() as usize,
+            value.as_value_ref() as usize,
+        ))
     }
 
     fn operand_value<'ctx>(

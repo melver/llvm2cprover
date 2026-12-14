@@ -176,12 +176,15 @@ fn attach_enforcement_assigns_contract(
     Ok(())
 }
 
-/// Whether an assigns helper's return type names a concrete writable object.
+/// Whether an assigns helper's return type names a concrete writable object. A byte pointee is
+/// not one: a typeless `getelementptr i8` (what Clang emits for field and array addressing)
+/// yields it whatever the object, so a byte frame needs the explicit size of
+/// `__llvm2cprover_object_upto`, which recovers as a byte array.
 fn is_assigns_frame_pointer(typ: &Type) -> bool {
     typ.is_pointer()
-        && !typ
-            .base_type()
-            .is_some_and(|pointee| pointee == &Type::empty())
+        && !typ.base_type().is_some_and(|pointee| {
+            pointee == &Type::empty() || pointee == &Type::unsigned_int(8_u32)
+        })
 }
 
 /// Require the explicit `assigns` clause both replacement and enforcement depend on.
@@ -632,7 +635,8 @@ fn validate_helper<'a>(
             }
             if !is_assigns_frame_pointer(&actual_return) {
                 bail!(
-                    "assigns helper `{helper_name}` for `{target_name}` must return a pointer with a concrete pointee type"
+                    "assigns helper `{helper_name}` for `{target_name}` must return a pointer with a known, non-byte pointee type; return `{}(ptr, sizeof *ptr)`",
+                    crate::translator::OBJECT_UPTO
                 );
             }
         }

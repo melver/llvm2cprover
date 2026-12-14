@@ -9,10 +9,11 @@
 // ---
 
 extern void __CPROVER_assert(_Bool, const char*);
+extern void *__llvm2cprover_object_upto(void *, __SIZE_TYPE__);
 
 extern int target(int* writable);
 
-int* contract_assigns_target(int* writable) { return writable + 0; }
+int* contract_assigns_target(int* writable) { return __llvm2cprover_object_upto(writable, sizeof *writable); }
 
 _Bool contract_ensures_target(int* writable, int result) {
   (void)writable;

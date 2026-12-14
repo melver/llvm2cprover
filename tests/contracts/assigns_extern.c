@@ -5,12 +5,13 @@
 // ---
 
 extern void __CPROVER_assert(_Bool, const char*);
+extern void *__llvm2cprover_object_upto(void *, __SIZE_TYPE__);
 
 extern void scribble(int* x, int* y);
 
 int* contract_assigns_scribble(int* x, int* y) {
   (void)y;
-  return x + 0;
+  return __llvm2cprover_object_upto(x, sizeof *x);
 }
 
 int main(void) {
