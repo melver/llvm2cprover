@@ -169,12 +169,17 @@ By default the `.goto` file holds structured function bodies in its symbol
 table, which CBMC (and `goto-cc`) goto-convert on load. `--goto-convert` also
 emits the converted instruction lists, which other consumers require; CBMC
 then uses them as they are. `--esbmc` implies `--goto-convert` for
-[ESBMC](https://github.com/esbmc/esbmc) (8.x or later reads CBMC binaries). It
-rejects `--enforce-contract` (frame checking needs CBMC's DFCC pass),
-`llvm.global_ctors` and `.init_array` (ESBMC ignores CBMC constructor
-functions), definitions of C runtime functions it models by name, such as
-`memmove` (ESBMC would replace them), and CBMC's MMIO hooks (ESBMC has no MMIO
-pass). Pass `--function` explicitly to ESBMC:
+[ESBMC](https://github.com/esbmc/esbmc) (8.x or later reads CBMC binaries).
+`--esbmc` rejects:
+
+- `--enforce-contract`: frame checking needs CBMC's DFCC pass.
+- `llvm.global_ctors`, `.preinit_array`, and `.init_array`: ESBMC ignores CBMC
+  constructor functions.
+- Definitions of C runtime functions ESBMC models by name, such as `memmove`:
+  ESBMC would replace them.
+- CBMC's MMIO hooks: ESBMC has no MMIO pass.
+
+Pass `--function` explicitly to ESBMC:
 
 ```sh
 llvm2cprover --esbmc example.bc -o example.goto
@@ -196,11 +201,12 @@ signature. Calls then run the definition: this covers `__assert_fail`, the
 falls back to `memmove`; a contract on the definition fails closed there).
 Other intrinsics that would lower to a defined model, such as `llvm.sqrt` with
 a defined `sqrt`, fail closed. Because CBMC models `abort()` as `assume(0)`, a
-linked libc `__assert_fail` that ends in `abort()` fails no property. Rust core
-panic entry points stay failures even when defined, and defining a name that
-starts with `llvm.`, `__CPROVER_`, or `__llvm2cprover_` fails closed, except
-CBMC's MMIO models `__CPROVER_mm_io_r` and `__CPROVER_mm_io_w`, which CBMC calls
-before each dereference.
+linked libc `__assert_fail` that ends in `abort()` fails no property.
+
+Rust core panic entry points stay failures even when defined, and defining a
+name that starts with `llvm.`, `__CPROVER_`, or `__llvm2cprover_` fails closed,
+except CBMC's MMIO models `__CPROVER_mm_io_r` and `__CPROVER_mm_io_w`, which
+CBMC calls before each dereference.
 
 Undefined behavior follows LLVM's split:
 
@@ -302,17 +308,21 @@ construct. In particular:
   `POINTER_OBJECT`, `POINTER_OFFSET`, `DYNAMIC_OBJECT`, and the `f` and `d`
   forms of `isnan`, `isinf`, and `isfinite`.
 
-Unsound approximations are opt-in by feature: `--unsound=varargs` ignores
-`va_start`, `va_end`, and `va_copy`; `--unsound=module-asm` ignores module-level
-inline assembly; `--unsound=global-dtors` ignores `llvm.global_dtors` and
-`.fini_array`; `--unsound=extern-weak` assumes `extern_weak` symbols are linked;
-`--unsound=fast-math` ignores fast-math flags and verifies the IEEE result;
-`--unsound=poison-flags` ignores every poison-generating flag, including
-`nsw`/`nuw` on arithmetic, and uses the plain result, which LLVM need not
-preserve for a violated flag (reported once per function in which one could
-yield `poison`). Bare `--unsound` enables all available approximations and
-prints a warning; automation should use explicit selectors. Every approximation
-actually taken is included in `--report` output.
+Unsound approximations are opt-in by feature:
+
+- `--unsound=varargs` ignores `va_start`, `va_end`, and `va_copy`.
+- `--unsound=module-asm` ignores module-level inline assembly.
+- `--unsound=global-dtors` ignores `llvm.global_dtors` and `.fini_array`.
+- `--unsound=extern-weak` assumes `extern_weak` symbols are linked.
+- `--unsound=fast-math` ignores fast-math flags and verifies the IEEE result.
+- `--unsound=poison-flags` ignores every poison-generating flag, including
+  `nsw`/`nuw` on arithmetic, and uses the plain result, which LLVM need not
+  preserve for a violated flag (reported once per function in which one could
+  yield `poison`).
+
+Bare `--unsound` enables all available approximations and prints a warning;
+automation should use explicit selectors. Every approximation actually taken is
+included in `--report` output.
 
 Stricter-than-LLVM checks are opt-in by feature as well; they may raise false
 alarms but never hide undefined behavior, so `--report` does not list them.
