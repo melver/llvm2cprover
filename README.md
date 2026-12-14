@@ -218,9 +218,11 @@ Undefined behavior follows LLVM's split:
 - Attributes and metadata (`noalias`, `nonnull`, `align`, `!range`, ...) are
   ignored, so the undefined behavior or `poison` they imply goes unreported.
 
-Atomic accesses ignore their memory ordering, and `fence` lowers to a no-op.
-That is exact under CBMC's default sequentially consistent memory model and
-over-approximates behaviors under weaker `--mm` models.
+Atomic accesses lose their memory ordering (atomic loads and stores lower to
+plain accesses), `fence` lowers to a no-op, and llvm2cprover adds no data-race
+checks. The checker's memory model decides which interleavings to explore, so
+under sequential consistency (the default in CBMC and ESBMC) behaviors LLVM
+allows for non-`seq_cst` atomics go unexplored.
 
 C++ exceptions use one in-flight exception record per thread. `__cxa_throw`
 and `resume` raise it. While it is in flight, a call that may unwind returns
