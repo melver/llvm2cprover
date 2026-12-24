@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 The llvm2cprover Authors
+
+[functions."llvm.read_register.i64"]
+model = "read_sp_model"

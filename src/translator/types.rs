@@ -19,7 +19,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use cprover_bindings::goto_program::{DatatypeComponent, Symbol, Type};
 use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::targets::TargetData;
-use inkwell::types::{AnyType, AnyTypeEnum, AsTypeRef, BasicTypeEnum, FunctionType, StructType};
+use inkwell::types::{
+    AnyType, AnyTypeEnum, AsTypeRef, BasicType, BasicTypeEnum, FunctionType, StructType,
+};
 use inkwell::values::{AsValueRef, BasicValueEnum, FunctionValue, InstructionValue};
 
 use super::Diagnostic;
@@ -201,6 +203,17 @@ impl TypeLowerer {
         let Ok(basic) = BasicTypeEnum::try_from(typ) else {
             return Ok(());
         };
+        if let BasicTypeEnum::StructType(s) = basic
+            && !s.is_sized()
+        {
+            if s.is_opaque() && matches!(usage, MemoryUse::Object) {
+                return Ok(());
+            }
+            return Err(Diagnostic::unsupported_type(format!(
+                "unsupported unsized struct type {}",
+                typ.print_to_string()
+            )));
+        }
         let lowered = Self::lowered_bit_size(td, basic);
         let fits = !matches!(basic, BasicTypeEnum::StructType(s)
             if self.misaligned_structs.contains(&(s.as_type_ref() as usize)))
@@ -357,6 +370,26 @@ impl TypeLowerer {
         &mut self,
         typ: StructType<'ctx>,
     ) -> std::result::Result<Type, Diagnostic> {
+        if typ.is_opaque() {
+            let tag = typ
+                .get_name()
+                .and_then(|name| name.to_str().ok())
+                .ok_or_else(|| Diagnostic::unsupported_type("unsupported anonymous opaque struct"))?
+                .to_owned();
+            // Emit an incomplete struct so CBMC can link a defining TU against this declaration
+            // while still rejecting dereferences in isolation.
+            if self.named_structs.insert(tag.clone()) {
+                self.aggregate_symbols
+                    .push(Symbol::incomplete_struct(tag.clone(), tag.clone()));
+            }
+            return Ok(Type::struct_tag(tag));
+        }
+        if !typ.is_sized() {
+            return Err(Diagnostic::unsupported_type(format!(
+                "unsupported unsized struct type {}",
+                typ.print_to_string()
+            )));
+        }
         // Lower each LLVM field to its GOTO type first so we can query
         // target_data for field offsets and sizes without borrow conflicts.
         let field_types = typ.get_field_types();
@@ -615,6 +648,43 @@ mod tests {
                 DatatypeComponent::field("field0", Type::unsigned_int(24_u32)),
                 DatatypeComponent::padding("$pad0", 8),
             ])
+        );
+    }
+
+    #[test]
+    fn lowers_opaque_struct_as_incomplete_object() {
+        let context = Context::create();
+        let opaque = context.opaque_struct_type("struct.fwd");
+        let wrapper = context.opaque_struct_type("struct.wrap");
+        wrapper.set_body(&[context.i32_type().into(), opaque.into()], false);
+
+        let mut lowerer = TypeLowerer::default();
+        lowerer.set_target_data(
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+        );
+        let lowered = lowerer
+            .lower_memory(opaque.as_any_type_enum(), MemoryUse::Object)
+            .expect("opaque struct object should lower");
+        assert_eq!(lowered, Type::struct_tag("struct.fwd"));
+
+        let symbols = lowerer.take_aggregate_symbols();
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].typ, Type::incomplete_struct("struct.fwd"));
+
+        assert!(
+            lowerer
+                .lower_memory(opaque.as_any_type_enum(), MemoryUse::Access)
+                .is_err()
+        );
+        assert!(
+            lowerer
+                .lower_memory(opaque.as_any_type_enum(), MemoryUse::Stride)
+                .is_err()
+        );
+        assert!(
+            lowerer
+                .lower_memory(wrapper.as_any_type_enum(), MemoryUse::Object)
+                .is_err()
         );
     }
 }

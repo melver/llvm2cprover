@@ -17,10 +17,13 @@ use std::slice;
 use anyhow::{Result, bail};
 use cprover_bindings::goto_program::{Expr, Location, Symbol, SymbolTable, Type};
 use cprover_bindings::{InternedString, MachineModel as GotoMachineModel, RoundingMode};
-use inkwell::llvm_sys::core::{
-    LLVMGetDebugLocColumn, LLVMGetDebugLocDirectory, LLVMGetDebugLocFilename, LLVMGetDebugLocLine,
-    LLVMGetGlobalParent, LLVMGetSourceFileName,
+use inkwell::llvm_sys::core::{LLVMGetGlobalParent, LLVMGetSourceFileName};
+use inkwell::llvm_sys::debuginfo::{
+    LLVMDIFileGetDirectory, LLVMDIFileGetFilename, LLVMDILocationGetColumn,
+    LLVMDILocationGetInlinedAt, LLVMDILocationGetLine, LLVMDILocationGetScope, LLVMDIScopeGetFile,
+    LLVMInstructionGetDebugLoc,
 };
+use inkwell::llvm_sys::prelude::LLVMMetadataRef;
 use inkwell::module::Module;
 use inkwell::values::{AsValueRef, FunctionValue, InstructionValue};
 
@@ -398,23 +401,45 @@ fn llvm_value_location(
     instruction: InstructionValue<'_>,
     function_name: Option<&str>,
 ) -> Option<Location> {
-    let value = instruction.as_value_ref();
-    // SAFETY: `value` is an instruction, which `LLVMGetDebugLoc*` accepts.
-    let line = unsafe { LLVMGetDebugLocLine(value) };
+    // SAFETY: `instruction` is a live LLVM instruction.
+    let mut debug_loc = unsafe { LLVMInstructionGetDebugLoc(instruction.as_value_ref()) };
+    // Synthetic inlined instructions (e.g. Clang's `llvm.ubsantrap`) carry line 0 in an artificial
+    // scope and record the real source position on their `inlinedAt` chain.
+    while !debug_loc.is_null() {
+        if let Some(location) = di_location(debug_loc, function_name) {
+            return Some(location);
+        }
+        // SAFETY: `debug_loc` is a non-null `DILocation`; returns null when not inlined.
+        debug_loc = unsafe { LLVMDILocationGetInlinedAt(debug_loc) };
+    }
+    None
+}
+
+fn di_location(debug_loc: LLVMMetadataRef, function_name: Option<&str>) -> Option<Location> {
+    // SAFETY: `debug_loc` is a non-null `DILocation` metadata node.
+    let line = unsafe { LLVMDILocationGetLine(debug_loc) };
     if line == 0 {
         return None;
     }
 
+    // SAFETY: `debug_loc` is a non-null `DILocation`; the verifier guarantees a non-null `DIScope`.
+    let scope = unsafe { LLVMDILocationGetScope(debug_loc) };
+    // SAFETY: `scope` is a non-null `DIScope`.
+    let di_file = unsafe { LLVMDIScopeGetFile(scope) };
+    if di_file.is_null() {
+        return None;
+    }
+
     let mut file_len = 0;
-    // SAFETY: `value` is an instruction, as above.
-    let file = unsafe { LLVMGetDebugLocFilename(value, &mut file_len) };
+    // SAFETY: `di_file` is a non-null `DIFile`.
+    let file = unsafe { LLVMDIFileGetFilename(di_file, &mut file_len) };
     if file.is_null() || file_len == 0 {
         return None;
     }
 
     let mut dir_len = 0;
-    // SAFETY: `value` is an instruction, as above.
-    let dir = unsafe { LLVMGetDebugLocDirectory(value, &mut dir_len) };
+    // SAFETY: `di_file` is a non-null `DIFile`.
+    let dir = unsafe { LLVMDIFileGetDirectory(di_file, &mut dir_len) };
     // LLVM splits debug paths into directory + file. Recombine them here so downstream
     // diagnostics and GOTO locations carry one stable path string.
     // SAFETY: LLVM returned a non-null pointer to `file_len` bytes of context-owned metadata.
@@ -436,8 +461,8 @@ fn llvm_value_location(
     } else {
         format!("{dir}/{file}")
     };
-    // SAFETY: `value` is an instruction, as above.
-    let col = unsafe { LLVMGetDebugLocColumn(value) };
+    // SAFETY: `debug_loc` is a non-null `DILocation`.
+    let col = unsafe { LLVMDILocationGetColumn(debug_loc) };
     let col = (col != 0).then_some(u64::from(col));
 
     Some(Location::new(
@@ -726,5 +751,63 @@ mod tests {
             Some("/tmp/no_debug.c")
         );
         assert_eq!(instruction_location.start_line(), Some(1));
+    }
+
+    #[test]
+    fn walks_inlined_at_for_line_zero_debug_locations() {
+        let context = Context::create();
+        let module = parse_module(
+            &context,
+            r#"
+                source_filename = "llvm-link"
+
+                declare void @llvm.ubsantrap(i8 immarg)
+
+                define void @f() !dbg !10 {
+                entry:
+                  call void @llvm.ubsantrap(i8 18), !dbg !22
+                  ret void, !dbg !23
+                }
+
+                !llvm.dbg.cu = !{!0}
+                !llvm.module.flags = !{!2, !3}
+                !0 = distinct !DICompileUnit(language: DW_LANG_C11, file: !1, producer: "clang", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug)
+                !1 = !DIFile(filename: "bounds.c", directory: "/src")
+                !2 = !{i32 7, !"Dwarf Version", i32 5}
+                !3 = !{i32 2, !"Debug Info Version", i32 3}
+                !10 = distinct !DISubprogram(name: "f", scope: !1, file: !1, line: 10, type: !12, scopeLine: 10, spFlags: DISPFlagDefinition, unit: !0)
+                !11 = distinct !DISubprogram(name: "__clang_trap_msg$Undefined Behavior Sanitizer$Array index out of bounds", scope: !1, file: !1, type: !12, flags: DIFlagArtificial, spFlags: DISPFlagDefinition, unit: !0)
+                !12 = !DISubroutineType(types: !13)
+                !13 = !{null}
+                !20 = !DILocation(line: 14, column: 9, scope: !10)
+                !21 = !DILocation(line: 0, scope: !11, inlinedAt: !20)
+                !22 = !DILocation(line: 0, scope: !11, inlinedAt: !21)
+                !23 = !DILocation(line: 0, scope: !10)
+            "#,
+        );
+        module.verify().expect("valid debug IR");
+        let function = module.get_function("f").expect("function");
+        let mut instructions = function
+            .get_first_basic_block()
+            .expect("block")
+            .get_instructions();
+        let trap = instructions.next().expect("trap");
+        let ret = instructions.next().expect("ret");
+
+        let trap_loc = instruction_location(trap, "f");
+        assert_eq!(trap_loc.filename().as_deref(), Some("/src/bounds.c"));
+        assert_eq!(trap_loc.start_line(), Some(14));
+        assert!(matches!(
+            trap_loc,
+            Location::Loc {
+                start_col: Some(9),
+                ..
+            }
+        ));
+
+        // Line-0 without an `inlinedAt` parent still falls back cleanly to module source file:1.
+        let ret_loc = instruction_location(ret, "f");
+        assert_eq!(ret_loc.filename().as_deref(), Some("llvm-link"));
+        assert_eq!(ret_loc.start_line(), Some(1));
     }
 }

@@ -4350,13 +4350,18 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 .unsupported_intrinsic(callee_name, "expects two operands")
                 .into());
         };
-        let fields = result
+        let fields: Vec<_> = result
             .typ()
             .lookup_components(self.symbols)
-            .filter(|fields| fields.len() >= 2 && fields[0].typ().len() == fields[1].typ().len())
-            .ok_or_else(|| {
-                self.unsupported_intrinsic(callee_name, "unsupported overflow result shape")
-            })?;
+            .into_iter()
+            .flatten()
+            .filter(|field| !field.is_padding())
+            .collect();
+        if fields.len() < 2 || fields[0].typ().len() != fields[1].typ().len() {
+            return Err(self
+                .unsupported_intrinsic(callee_name, "unsupported overflow result shape")
+                .into());
+        }
         let result_type = fields[0].typ();
         let overflow_type = fields[1].typ();
         if lhs.typ() != &result_type || rhs.typ() != &result_type {
