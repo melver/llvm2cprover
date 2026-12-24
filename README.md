@@ -619,6 +619,7 @@ control to an indirect destination.
 after successful translation. It includes:
 
 - referenced-but-undefined input functions, omitting unused declarations
+- referenced-but-undefined external globals, omitting unused declarations
 - every enabled approximation actually taken, with its enclosing function (if
   any) and best-effort source location
 - every compiled inline-assembly model actually used

@@ -205,7 +205,7 @@ model = "model"
     );
     let report_json: Value = serde_json::from_slice(&fs::read(&report).expect("missing report"))
         .expect("invalid report");
-    assert_eq!(report_json["schema_version"], 4);
+    assert_eq!(report_json["schema_version"], 5);
     assert_eq!(report_json["machine_model"], "lp64");
     assert_eq!(report_json["target_triple"], "x86_64-unknown-linux-gnu");
     assert_eq!(
@@ -413,7 +413,7 @@ model = "model"
 
     let report_json: Value = serde_json::from_slice(&fs::read(&report).expect("missing report"))
         .expect("invalid report");
-    assert_eq!(report_json["schema_version"], 4);
+    assert_eq!(report_json["schema_version"], 5);
     assert_eq!(report_json["inline_asm_models"][0]["asm"], "opaque");
     assert_eq!(report_json["inline_asm_models"][0]["constraints"], "=r,r");
     assert_eq!(report_json["inline_asm_models"][0]["dialect"], "att");
@@ -899,6 +899,7 @@ requires = "missing_other_requires"
         report_json["undefined_functions"],
         serde_json::json!(["reachable_extern"])
     );
+    assert_eq!(report_json["undefined_globals"], serde_json::json!([]));
     assert_eq!(
         report_json["contracts"],
         serde_json::json!([
@@ -909,6 +910,109 @@ requires = "missing_other_requires"
                 "discharged": false,
             }
         ])
+    );
+}
+
+#[test]
+fn report_lists_referenced_undefined_globals_in_entry_cone() {
+    let input = input_file(
+        r#"
+@defined_g = global i32 7
+@reachable_ext = external global i32
+@unused_ext = external global i32
+@unreachable_ext = external global i32
+
+define i32 @dead() {
+entry:
+  %v = load i32, ptr @unreachable_ext, align 4
+  ret i32 %v
+}
+
+define i32 @main() {
+entry:
+  %a = load i32, ptr @defined_g, align 4
+  %b = load i32, ptr @reachable_ext, align 4
+  %sum = add i32 %a, %b
+  ret i32 %sum
+}
+"#,
+    );
+    let goto = input.with_extension("goto");
+    let report = input.with_extension("report.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_llvm2cprover"))
+        .args(["--input-format=ll", "--entry", "main", "--report"])
+        .arg(&report)
+        .arg("-o")
+        .arg(&goto)
+        .arg(&input)
+        .output()
+        .expect("failed to run llvm2cprover");
+    fs::remove_file(&input).expect("failed to remove test input");
+    let _ = fs::remove_file(&goto);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("missing report"))
+            .expect("report was not valid JSON");
+    fs::remove_file(&report).expect("failed to remove report");
+
+    assert_eq!(
+        report_json["undefined_globals"],
+        serde_json::json!(["reachable_ext"])
+    );
+}
+
+#[test]
+fn report_omits_unused_and_dce_dead_constant_undefined_globals() {
+    let input = input_file(
+        r#"
+@live_ext = external global i32
+@unused_ext = external global i32
+@dce_ext = external global [4 x i8]
+declare i32 @pers_ext(...)
+
+define i32 @main() personality ptr @pers_ext {
+entry:
+  %dead = load i8, ptr getelementptr ([4 x i8], ptr @dce_ext, i64 0, i64 1), align 1
+  %live = load i32, ptr @live_ext, align 4
+  ret i32 %live
+}
+"#,
+    );
+    let goto = input.with_extension("goto");
+    let report = input.with_extension("report.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_llvm2cprover"))
+        .args(["--input-format=ll", "--pre-passes", "dce", "--report"])
+        .arg(&report)
+        .arg("-o")
+        .arg(&goto)
+        .arg(&input)
+        .output()
+        .expect("failed to run llvm2cprover");
+    fs::remove_file(&input).expect("failed to remove test input");
+    let _ = fs::remove_file(&goto);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("missing report"))
+            .expect("report was not valid JSON");
+    fs::remove_file(&report).expect("failed to remove report");
+
+    assert_eq!(
+        report_json["undefined_globals"],
+        serde_json::json!(["live_ext"])
+    );
+    assert_eq!(
+        report_json["undefined_functions"],
+        serde_json::json!(["pers_ext"])
     );
 }
 
