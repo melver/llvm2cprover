@@ -93,6 +93,7 @@ impl ReportCollector {
                 side_effects: site.side_effects,
                 align_stack: site.align_stack,
                 function: site.function.to_owned(),
+                signature: site.signature.to_owned(),
                 model: model.to_owned(),
                 discharged: false,
             });
@@ -119,6 +120,7 @@ struct InlineAsmAssumption {
     side_effects: bool,
     align_stack: bool,
     function: String,
+    signature: String,
     model: String,
     discharged: bool,
 }

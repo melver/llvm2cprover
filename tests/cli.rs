@@ -420,6 +420,10 @@ model = "model"
     assert_eq!(report_json["inline_asm_models"][0]["side_effects"], true);
     assert_eq!(report_json["inline_asm_models"][0]["align_stack"], false);
     assert_eq!(report_json["inline_asm_models"][0]["function"], "f");
+    assert_eq!(
+        report_json["inline_asm_models"][0]["signature"],
+        "i32 (i32)"
+    );
     assert_eq!(report_json["inline_asm_models"][0]["model"], "model");
     assert_eq!(report_json["inline_asm_models"][0]["discharged"], false);
 
@@ -608,7 +612,7 @@ model = "model_first"
 }
 
 #[test]
-fn asm_manifest_qualifies_cross_function_signatures_but_flags_same_function_conflicts() {
+fn asm_manifest_qualifies_polymorphic_templates_by_signature() {
     let input = input_file(
         r#"
 define i32 @scalar32(i32 %value) {
@@ -645,13 +649,15 @@ entry:
     let entries = generated["inline_asm"]
         .as_array()
         .expect("missing inline_asm entries");
-    assert_eq!(entries.len(), 3);
-    assert_eq!(entries[0]["function"].as_str(), Some("mixed"));
-    assert_eq!(entries[1]["function"].as_str(), Some("scalar32"));
-    assert_eq!(entries[2]["function"].as_str(), Some("scalar64"));
-    assert!(stdout.contains(
-        "an enclosing function uses this template with incompatible signatures; function qualification cannot distinguish those sites"
-    ));
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["signature"].as_str(), Some("i32 (i32)"));
+    assert_eq!(entries[1]["signature"].as_str(), Some("i64 (i64)"));
+    assert!(entries[0].get("function").is_none());
+    assert!(entries[1].get("function").is_none());
+    assert!(stdout.contains("# Enclosing functions: \"mixed\", \"scalar32\""));
+    assert!(stdout.contains("# Enclosing functions: \"mixed\", \"scalar64\""));
+    llvm2cprover::contracts::parse_contracts(&stdout)
+        .expect("signature-qualified manifest entries should not overlap");
     assert!(
         String::from_utf8_lossy(&output.stderr)
             .contains("1 distinct inline-assembly template(s) from 4 unmatched site(s)")

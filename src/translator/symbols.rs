@@ -795,7 +795,7 @@ impl ConeOfInfluence {
         while !builder.body_worklist.is_empty() || !builder.global_worklist.is_empty() {
             while let Some(name) = builder.body_worklist.pop() {
                 if let Some(&function) = builder.functions.get(&name) {
-                    builder.visit_function_body(&name, function);
+                    builder.visit_function_body(&name, function)?;
                 }
             }
             while let Some(name) = builder.global_worklist.pop() {
@@ -907,7 +907,11 @@ impl<'ctx> ConeBuilder<'_, 'ctx> {
         }
     }
 
-    fn visit_function_body(&mut self, function_name: &str, function: FunctionValue<'ctx>) {
+    fn visit_function_body(
+        &mut self,
+        function_name: &str,
+        function: FunctionValue<'ctx>,
+    ) -> Result<()> {
         for block in function.get_basic_blocks() {
             for instruction in block.get_instructions() {
                 let opcode = instruction.get_opcode();
@@ -924,7 +928,21 @@ impl<'ctx> ConeBuilder<'_, 'ctx> {
                     if unsafe { !LLVMIsAInlineAsm(raw_callee).is_null() } {
                         if self.contracts.has_inline_asm_models()
                             && let Ok(metadata) = super::asm_manifest::decode_inline_asm(raw_callee)
+                            && self.contracts.inline_asm_models().any(|mapping| {
+                                mapping
+                                    .function
+                                    .as_deref()
+                                    .is_none_or(|qualified| qualified == function_name)
+                                    && mapping.same_assembly(
+                                        &metadata.asm,
+                                        &metadata.constraints,
+                                        metadata.dialect,
+                                        metadata.side_effects,
+                                        metadata.align_stack,
+                                    )
+                            })
                         {
+                            let signature = super::asm_manifest::inline_asm_signature(instruction)?;
                             let site = InlineAsmSite {
                                 asm: &metadata.asm,
                                 constraints: &metadata.constraints,
@@ -932,6 +950,7 @@ impl<'ctx> ConeBuilder<'_, 'ctx> {
                                 side_effects: metadata.side_effects,
                                 align_stack: metadata.align_stack,
                                 function: function_name,
+                                signature: &signature,
                             };
                             if let Some(mapping) = self.contracts.inline_asm_model(&site) {
                                 self.mark_function_reachable(&mapping.model);
@@ -975,6 +994,7 @@ impl<'ctx> ConeBuilder<'_, 'ctx> {
                 }
             }
         }
+        Ok(())
     }
 }
 

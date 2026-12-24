@@ -8,16 +8,22 @@
 //! the rules that consume them, without performing any GOTO lowering.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::CStr;
+use std::ptr;
 use std::slice;
 
 use anyhow::{Context as _, Result, bail};
+use inkwell::llvm_sys::LLVMTypeKind;
 use inkwell::llvm_sys::core::{
-    LLVMGetCalledValue, LLVMGetInlineAsmAsmString, LLVMGetInlineAsmCanUnwind,
-    LLVMGetInlineAsmConstraintString, LLVMGetInlineAsmDialect, LLVMGetInlineAsmHasSideEffects,
-    LLVMGetInlineAsmNeedsAlignedStack, LLVMGetModuleInlineAsm, LLVMGetNumArgOperands,
-    LLVMIsAInlineAsm,
+    LLVMCountParamTypes, LLVMCountStructElementTypes, LLVMDisposeMessage, LLVMFunctionType,
+    LLVMGetCalledFunctionType, LLVMGetCalledValue, LLVMGetElementType, LLVMGetInlineAsmAsmString,
+    LLVMGetInlineAsmCanUnwind, LLVMGetInlineAsmConstraintString, LLVMGetInlineAsmDialect,
+    LLVMGetInlineAsmHasSideEffects, LLVMGetInlineAsmNeedsAlignedStack, LLVMGetModuleInlineAsm,
+    LLVMGetParamTypes, LLVMGetReturnType, LLVMGetStructName, LLVMGetTargetExtTypeNumTypeParams,
+    LLVMGetTargetExtTypeTypeParam, LLVMGetTypeKind, LLVMIsAInlineAsm, LLVMIsLiteralStruct,
+    LLVMPrintTypeToString, LLVMStructGetTypeAtIndex,
 };
-use inkwell::llvm_sys::prelude::LLVMValueRef;
+use inkwell::llvm_sys::prelude::{LLVMTypeRef, LLVMValueRef};
 use inkwell::module::Module;
 use inkwell::types::AnyType;
 use inkwell::values::{AsValueRef, InstructionOpcode, InstructionValue};
@@ -77,7 +83,7 @@ impl TemplateKey {
     ///
     /// Going through [`InlineAsmModel`] means the emitted schema is the one the loader parses;
     /// a new manifest field breaks this constructor instead of silently going unemitted.
-    fn into_model(self, function: Option<String>) -> InlineAsmModel {
+    fn into_model(self, function: Option<String>, signature: Option<String>) -> InlineAsmModel {
         InlineAsmModel {
             asm: self.asm,
             constraints: self.constraints,
@@ -85,6 +91,7 @@ impl TemplateKey {
             side_effects: self.side_effects,
             align_stack: self.align_stack,
             function,
+            signature,
             model: "...".to_owned(),
         }
     }
@@ -92,17 +99,12 @@ impl TemplateKey {
 
 #[derive(Debug, Default)]
 struct TemplateSites {
-    /// Enclosing function name to the model signatures its sites require.
+    /// Enclosing function name to the LLVM signatures its sites require.
     functions: BTreeMap<String, BTreeSet<String>>,
+    /// Distinct LLVM signatures to the model-signature comment and enclosing functions.
+    by_signature: BTreeMap<String, (String, BTreeSet<String>)>,
     sites: usize,
-    qualified_conflict: bool,
-}
-
-impl TemplateSites {
-    /// Every model signature this template needs, across all enclosing functions.
-    fn signatures(&self) -> BTreeSet<&String> {
-        self.functions.values().flatten().collect()
-    }
+    function_conflict: bool,
 }
 
 /// Scan a parsed module and render models for every unmatched, modellable assembly site.
@@ -130,8 +132,6 @@ pub(crate) fn generate(module: &Module<'_>, contracts: &ContractMap) -> Result<A
                     continue;
                 }
                 let metadata = decode_inline_asm(raw_asm)?;
-                // SAFETY: `raw_instruction` is a call/invoke/callbr, i.e. a `CallBase`.
-                let argument_count = unsafe { LLVMGetNumArgOperands(raw_instruction) };
                 if is_elided_barrier(instruction, &metadata) {
                     continue;
                 }
@@ -140,6 +140,7 @@ pub(crate) fn generate(module: &Module<'_>, contracts: &ContractMap) -> Result<A
                     continue;
                 }
 
+                let signature = inline_asm_signature(instruction)?;
                 let site = InlineAsmSite {
                     asm: &metadata.asm,
                     constraints: &metadata.constraints,
@@ -147,12 +148,13 @@ pub(crate) fn generate(module: &Module<'_>, contracts: &ContractMap) -> Result<A
                     side_effects: metadata.side_effects,
                     align_stack: metadata.align_stack,
                     function: &function_name,
+                    signature: &signature,
                 };
                 if contracts.inline_asm_model(&site).is_some() {
                     continue;
                 }
 
-                let signature = llvm_model_signature(instruction, argument_count)?;
+                let model_signature = inline_asm_model_signature(instruction, &signature)?;
                 let key = TemplateKey {
                     asm: metadata.asm,
                     constraints: metadata.constraints,
@@ -160,24 +162,34 @@ pub(crate) fn generate(module: &Module<'_>, contracts: &ContractMap) -> Result<A
                     side_effects: metadata.side_effects,
                     align_stack: metadata.align_stack,
                 };
-                // A rule already matching this template for some other function must be
-                // narrowed too, or the emitted stub would overlap it and be rejected.
-                let qualified_conflict = contracts.inline_asm_models().any(|mapping| {
-                    mapping.same_assembly(
-                        &key.asm,
-                        &key.constraints,
-                        key.dialect,
-                        key.side_effects,
-                        key.align_stack,
-                    )
-                });
-                let sites = templates.entry(key).or_default();
-                sites.qualified_conflict |= qualified_conflict;
+                // Any rule already qualifying this template by function in an existing manifest
+                // must not be overlapped by the emitted stub: carry forward the function qualifier.
+                let sites = templates
+                    .entry(key)
+                    .or_insert_with_key(|key| TemplateSites {
+                        function_conflict: contracts.inline_asm_models().any(|mapping| {
+                            mapping.function.is_some()
+                                && mapping.same_assembly(
+                                    &key.asm,
+                                    &key.constraints,
+                                    key.dialect,
+                                    key.side_effects,
+                                    key.align_stack,
+                                )
+                        }),
+                        ..TemplateSites::default()
+                    });
                 sites
                     .functions
                     .entry(function_name.clone())
                     .or_default()
-                    .insert(signature);
+                    .insert(signature.clone());
+                sites
+                    .by_signature
+                    .entry(signature)
+                    .or_insert_with(|| (model_signature, BTreeSet::new()))
+                    .1
+                    .insert(function_name.clone());
                 sites.sites += 1;
             }
         }
@@ -189,28 +201,44 @@ pub(crate) fn generate(module: &Module<'_>, contracts: &ContractMap) -> Result<A
         if index != 0 {
             toml.push('\n');
         }
-        let signatures = sites.signatures();
-        let signatures_vary_by_function = signatures.len() > 1
-            && (sites.functions.values())
-                .any(|only| only.iter().collect::<BTreeSet<_>>() != signatures);
-        if sites.qualified_conflict || signatures_vary_by_function {
-            for (function_index, (function, function_signatures)) in
-                sites.functions.iter().enumerate()
+        // Always qualify emitted stubs by signature so incremental manifests built with
+        // `--contracts` across `--entry` cones never capture incompatible call sites.
+        if sites.function_conflict {
+            let mut entry_index = 0;
+            for (function, signatures) in &sites.functions {
+                for signature in signatures {
+                    if entry_index != 0 {
+                        toml.push('\n');
+                    }
+                    entry_index += 1;
+                    let (model_signature, _) = &sites.by_signature[signature];
+                    render_entry(
+                        &mut toml,
+                        template.clone(),
+                        model_signature,
+                        slice::from_ref(function),
+                        Some(function.clone()),
+                        signature.clone(),
+                    )?;
+                }
+            }
+        } else {
+            for (sig_index, (signature, (model_signature, functions))) in
+                sites.by_signature.iter().enumerate()
             {
-                if function_index != 0 {
+                if sig_index != 0 {
                     toml.push('\n');
                 }
+                let functions = functions.iter().cloned().collect::<Vec<_>>();
                 render_entry(
                     &mut toml,
                     template.clone(),
-                    &function_signatures.iter().collect(),
-                    slice::from_ref(function),
-                    Some(function.clone()),
+                    model_signature,
+                    &functions,
+                    None,
+                    signature.clone(),
                 )?;
             }
-        } else {
-            let functions = sites.functions.keys().cloned().collect::<Vec<_>>();
-            render_entry(&mut toml, template.clone(), &signatures, &functions, None)?;
         }
     }
 
@@ -226,9 +254,10 @@ pub(crate) fn generate(module: &Module<'_>, contracts: &ContractMap) -> Result<A
 fn render_entry(
     output: &mut String,
     template: TemplateKey,
-    signatures: &BTreeSet<&String>,
+    model_signature: &str,
     functions: &[String],
-    qualifier: Option<String>,
+    function_qualifier: Option<String>,
+    signature_qualifier: String,
 ) -> Result<()> {
     output.push_str("# Enclosing functions: ");
     output.push_str(
@@ -239,18 +268,11 @@ fn render_entry(
             .join(", "),
     );
     output.push('\n');
-    for signature in signatures {
-        output.push_str("# Required model signature: ");
-        output.push_str(signature);
-        output.push('\n');
-    }
-    if signatures.len() > 1 {
-        output.push_str(
-            "# NOTE: an enclosing function uses this template with incompatible signatures; function qualification cannot distinguish those sites.\n",
-        );
-    }
+    output.push_str("# Required model signature: ");
+    output.push_str(model_signature);
+    output.push('\n');
     let skeleton = ManifestSkeleton {
-        inline_asm: vec![template.into_model(qualifier)],
+        inline_asm: vec![template.into_model(function_qualifier, Some(signature_qualifier))],
     };
     output.push_str(
         &toml::to_string(&skeleton).context("failed to render inline-assembly manifest")?,
@@ -345,17 +367,123 @@ fn inline_asm_string(
         .with_context(|| format!("inline-assembly {field} is not valid UTF-8"))
 }
 
-fn llvm_model_signature(instruction: InstructionValue<'_>, argument_count: u32) -> Result<String> {
-    let return_type = instruction.get_type().print_to_string().to_string();
-    let mut parameters = Vec::with_capacity(argument_count as usize);
-    for index in 0..argument_count {
-        let Some(operand) = instruction.get_operand(index) else {
-            bail!("inline asm call is missing argument {index}");
-        };
-        let Some(value) = operand.value() else {
-            bail!("inline asm argument {index} is not an LLVM value");
-        };
-        parameters.push(value.get_type().print_to_string().to_string());
+/// Canonical LLVM call signature (`<ret> (<arg>, ...)`) for one inline-assembly site.
+pub(crate) fn inline_asm_signature(instruction: InstructionValue<'_>) -> Result<String> {
+    let fn_ty = called_function_type(instruction)?;
+    if has_unnamed_identified_struct(fn_ty) {
+        bail!(
+            "inline-assembly signature uses an unnamed identified struct type, which has no \
+             stable canonical name across LLVM contexts"
+        );
     }
-    Ok(format!("{return_type} @model({})", parameters.join(", ")))
+    Ok(llvm_type_to_string(fn_ty))
+}
+
+/// Format `<ret> @model(<arg>, ...)` for the `# Required model signature:` comment without
+/// splitting inside quoted struct names that contain ` (`.
+fn inline_asm_model_signature(
+    instruction: InstructionValue<'_>,
+    signature: &str,
+) -> Result<String> {
+    let fn_ty = called_function_type(instruction)?;
+    // SAFETY: `fn_ty` is a live `LLVMFunctionTypeKind` returned by `LLVMGetCalledFunctionType`.
+    let ret_ty = unsafe { LLVMGetReturnType(fn_ty) };
+    // Printing `ret_ty` inside a function type prints named structs by compact name (`%S`),
+    // matching `signature` instead of expanding `%S = type { ... }`.
+    // SAFETY: `ret_ty` is the valid return type of `fn_ty`.
+    let ret_fn = unsafe { LLVMFunctionType(ret_ty, ptr::null_mut(), 0, 0) };
+    let ret_sig = llvm_type_to_string(ret_fn);
+    let ret = ret_sig.strip_suffix(" ()").unwrap_or(&ret_sig);
+    let args = signature
+        .strip_prefix(ret)
+        .and_then(|rest| rest.strip_prefix(' '))
+        .unwrap_or("()");
+    Ok(format!("{ret} @model{args}"))
+}
+
+fn called_function_type(instruction: InstructionValue<'_>) -> Result<LLVMTypeRef> {
+    if !matches!(
+        instruction.get_opcode(),
+        InstructionOpcode::Call | InstructionOpcode::Invoke | InstructionOpcode::CallBr
+    ) {
+        bail!("expected call, invoke, or callbr instruction for inline-assembly signature");
+    }
+    // SAFETY: Opcode check above guarantees `instruction` is a `CallBase`.
+    let fn_ty = unsafe { LLVMGetCalledFunctionType(instruction.as_value_ref()) };
+    if fn_ty.is_null() {
+        bail!("inline-assembly call has no called function type");
+    }
+    Ok(fn_ty)
+}
+
+fn has_unnamed_identified_struct(ty: LLVMTypeRef) -> bool {
+    // SAFETY: Callers pass a live non-null `LLVMTypeRef`.
+    let kind = unsafe { LLVMGetTypeKind(ty) };
+    match kind {
+        LLVMTypeKind::LLVMFunctionTypeKind => {
+            // SAFETY: `ty` has `LLVMFunctionTypeKind`.
+            let ret = unsafe { LLVMGetReturnType(ty) };
+            if has_unnamed_identified_struct(ret) {
+                return true;
+            }
+            // SAFETY: `ty` has `LLVMFunctionTypeKind`.
+            let count = unsafe { LLVMCountParamTypes(ty) } as usize;
+            let mut params = vec![ptr::null_mut(); count];
+            if count != 0 {
+                // SAFETY: `params` has length `count == LLVMCountParamTypes(ty)`.
+                unsafe { LLVMGetParamTypes(ty, params.as_mut_ptr()) };
+            }
+            params.into_iter().any(has_unnamed_identified_struct)
+        }
+        LLVMTypeKind::LLVMStructTypeKind => {
+            // SAFETY: `ty` has `LLVMStructTypeKind`.
+            let is_literal = unsafe { LLVMIsLiteralStruct(ty) != 0 };
+            if is_literal {
+                // SAFETY: `ty` has `LLVMStructTypeKind`.
+                let count = unsafe { LLVMCountStructElementTypes(ty) };
+                (0..count).any(|index| {
+                    // SAFETY: `index < LLVMCountStructElementTypes(ty)`.
+                    let elem = unsafe { LLVMStructGetTypeAtIndex(ty, index) };
+                    has_unnamed_identified_struct(elem)
+                })
+            } else {
+                // SAFETY: `ty` is an identified struct (`!is_literal`).
+                let name = unsafe { LLVMGetStructName(ty) };
+                if name.is_null() {
+                    return true;
+                }
+                // SAFETY: `LLVMGetStructName` returned a non-null NUL-terminated string.
+                unsafe { CStr::from_ptr(name) }.to_bytes().is_empty()
+            }
+        }
+        LLVMTypeKind::LLVMArrayTypeKind
+        | LLVMTypeKind::LLVMVectorTypeKind
+        | LLVMTypeKind::LLVMScalableVectorTypeKind => {
+            // SAFETY: Arrays and vectors have an element type for `LLVMGetElementType`.
+            let elem = unsafe { LLVMGetElementType(ty) };
+            has_unnamed_identified_struct(elem)
+        }
+        LLVMTypeKind::LLVMTargetExtTypeKind => {
+            // SAFETY: `ty` has `LLVMTargetExtTypeKind`.
+            let count = unsafe { LLVMGetTargetExtTypeNumTypeParams(ty) };
+            (0..count).any(|index| {
+                // SAFETY: `index < LLVMGetTargetExtTypeNumTypeParams(ty)`.
+                let param = unsafe { LLVMGetTargetExtTypeTypeParam(ty, index) };
+                has_unnamed_identified_struct(param)
+            })
+        }
+        _ => false,
+    }
+}
+
+fn llvm_type_to_string(ty: LLVMTypeRef) -> String {
+    // SAFETY: `ty` is a live `LLVMTypeRef`; `LLVMPrintTypeToString` allocates a C string.
+    let raw = unsafe { LLVMPrintTypeToString(ty) };
+    // SAFETY: `raw` is a NUL-terminated string allocated by LLVM.
+    let text = unsafe { CStr::from_ptr(raw) }
+        .to_string_lossy()
+        .into_owned();
+    // SAFETY: `raw` was returned by `LLVMPrintTypeToString` and has not been freed.
+    unsafe { LLVMDisposeMessage(raw) };
+    text
 }
