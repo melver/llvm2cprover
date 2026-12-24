@@ -1084,6 +1084,11 @@ pub(super) fn stack_save(value: BasicValueEnum<'_>) -> Option<InstructionValue<'
 /// Then no initializer or escaped address writes it, and a load from it reads one of these values,
 /// as after `mem2reg`.
 pub(super) fn slot_stores(slot: BasicValueEnum<'_>) -> (Vec<BasicValueEnum<'_>>, bool) {
+    // Constant pointer values (`null`, `undef`, `poison`) have no LLVM use list and assert in
+    // `LLVMGetFirstUse`; `is_undef()` also covers `poison`.
+    if matches!(slot, BasicValueEnum::PointerValue(p) if p.is_null() || p.is_undef()) {
+        return (Vec::new(), false);
+    }
     let mut sole = slot
         .as_instruction_value()
         .is_some_and(|slot| slot.get_opcode() == InstructionOpcode::Alloca);
@@ -1649,5 +1654,14 @@ mod tests {
             .as_pointer_value()
             .into();
         assert_eq!(names(global), (vec!["p".into()], false));
+    }
+
+    #[test]
+    fn slot_stores_ignores_constant_data_pointers() {
+        let context = Context::create();
+        let ptr_ty = context.ptr_type(inkwell::AddressSpace::default());
+        assert_eq!(slot_stores(ptr_ty.const_null().into()), (vec![], false));
+        assert_eq!(slot_stores(ptr_ty.get_undef().into()), (vec![], false));
+        assert_eq!(slot_stores(ptr_ty.get_poison().into()), (vec![], false));
     }
 }
