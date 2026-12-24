@@ -6,15 +6,18 @@
 //! Reports are emitted only after lowering and GOTO serialization succeed, so a
 //! failed translation cannot leave behind a newly generated report.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use cprover_bindings::goto_program::{Location, SymbolTable};
-use inkwell::llvm_sys::core::LLVMGetFirstUse;
+use inkwell::llvm_sys::core::{
+    LLVMGetFirstUse, LLVMGetNextUse, LLVMGetUser, LLVMIsAConstant, LLVMIsAGlobalValue,
+    LLVMIsAInstruction,
+};
 use inkwell::module::Module;
-use inkwell::values::{AsValueRef, FunctionValue};
+use inkwell::values::{AsValueRef, GlobalValue};
 use serde::Serialize;
 
 use crate::contracts::{ContractMap, FunctionContract, InlineAsmDialect, InlineAsmSite};
@@ -90,6 +93,7 @@ impl ReportCollector {
                 side_effects: site.side_effects,
                 align_stack: site.align_stack,
                 function: site.function.to_owned(),
+                signature: site.signature.to_owned(),
                 model: model.to_owned(),
                 discharged: false,
             });
@@ -116,6 +120,7 @@ struct InlineAsmAssumption {
     side_effects: bool,
     align_stack: bool,
     function: String,
+    signature: String,
     model: String,
     discharged: bool,
 }
@@ -129,6 +134,7 @@ struct TranslationReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pre_passes: Option<String>,
     undefined_functions: Vec<String>,
+    undefined_globals: Vec<String>,
     approximations: Vec<Approximation>,
     inline_asm_models: Vec<InlineAsmAssumption>,
     contracts: Vec<ContractAssumption>,
@@ -172,7 +178,7 @@ pub(crate) fn write_report(
         (&a.function, &a.construct, a.feature).cmp(&(&b.function, &b.construct, b.feature))
     });
     let report = TranslationReport {
-        schema_version: 4,
+        schema_version: 5,
         machine_model: machine_model.as_str(),
         target_triple: module.get_triple().as_str().to_string_lossy().into_owned(),
         data_layout: module
@@ -188,6 +194,7 @@ pub(crate) fn write_report(
             &resolved_functions,
             symbols,
         ),
+        undefined_globals: undefined_globals(module, symbols),
         approximations,
         inline_asm_models: inline_asm_models.into_iter().collect(),
         contracts: contracts
@@ -219,12 +226,14 @@ fn undefined_functions(
 ) -> Vec<String> {
     let mut undefined = module
         .get_functions()
-        .filter(|function| function.count_basic_blocks() == 0 && is_referenced(*function))
+        .filter(|function| {
+            function.count_basic_blocks() == 0 && is_referenced(function.as_global_value())
+        })
         .map(|function| function.get_name().to_string_lossy().into_owned())
         .filter(|name| {
             !name.starts_with("llvm.")
                 && !resolved_functions.contains(name)
-                && is_unresolved_function(symbols, name)
+                && is_unresolved_symbol(symbols, name)
         })
         .collect::<BTreeSet<_>>();
 
@@ -243,7 +252,7 @@ fn undefined_functions(
             undefined.remove(target);
         }
         for helper in contract.helpers() {
-            if is_unresolved_function(symbols, helper) {
+            if is_unresolved_symbol(symbols, helper) {
                 undefined.insert(helper.to_owned());
             }
         }
@@ -252,15 +261,52 @@ fn undefined_functions(
     undefined.into_iter().collect()
 }
 
-fn is_unresolved_function(symbols: &SymbolTable, name: &str) -> bool {
+fn undefined_globals(module: &Module<'_>, symbols: &SymbolTable) -> Vec<String> {
+    module
+        .get_globals()
+        .filter(|global| global.is_declaration() && is_referenced(*global))
+        .map(|global| global.get_name().to_string_lossy().into_owned())
+        .filter(|name| !super::is_reserved(name) && is_unresolved_symbol(symbols, name))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn is_unresolved_symbol(symbols: &SymbolTable, name: &str) -> bool {
     symbols
         .lookup(name)
         .is_some_and(|symbol| symbol.is_extern && symbol.value.is_none())
 }
 
-fn is_referenced(function: FunctionValue<'_>) -> bool {
-    // SAFETY: `function` is a live value; `LLVMGetFirstUse` returns null when it has no uses.
-    unsafe { !LLVMGetFirstUse(function.as_value_ref()).is_null() }
+/// Whether `value` has at least one live instruction or global-value user (including function
+/// `personality`/`prefix`/`prologue` operands and global initializers), ignoring dangling constant
+/// expressions left cached on the `LLVMContext` after pre-passes.
+fn is_referenced(value: GlobalValue<'_>) -> bool {
+    let mut visited = HashSet::new();
+    let mut worklist = vec![value.as_value_ref()];
+    while let Some(current) = worklist.pop() {
+        // SAFETY: `current` is the live `GlobalValue` or a live constant user reachable from it.
+        let mut usage = unsafe { LLVMGetFirstUse(current) };
+        while !usage.is_null() {
+            // SAFETY: `usage` is a non-null `LLVMUseRef` from `LLVMGetFirstUse`/`LLVMGetNextUse`.
+            let user = unsafe { LLVMGetUser(usage) };
+            // SAFETY: `LLVMIsAInstruction` accepts any value and returns null on mismatch.
+            let is_inst = unsafe { !LLVMIsAInstruction(user).is_null() };
+            // SAFETY: `LLVMIsAGlobalValue` accepts any value and returns null on mismatch.
+            let is_global = unsafe { !LLVMIsAGlobalValue(user).is_null() };
+            if is_inst || is_global {
+                return true;
+            }
+            // SAFETY: `LLVMIsAConstant` accepts any value and returns null on mismatch.
+            let is_const = unsafe { !LLVMIsAConstant(user).is_null() };
+            if is_const && visited.insert(user) {
+                worklist.push(user);
+            }
+            // SAFETY: `usage` is a non-null `LLVMUseRef`.
+            usage = unsafe { LLVMGetNextUse(usage) };
+        }
+    }
+    false
 }
 
 fn contract_assumption(

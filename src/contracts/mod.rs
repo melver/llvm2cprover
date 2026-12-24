@@ -46,6 +46,9 @@ pub struct InlineAsmModel {
     /// Optional enclosing function name used to narrow the rule.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function: Option<String>,
+    /// Optional LLVM call signature (`<ret> (<arg>, ...)`) used to narrow the rule.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
     /// Defined LLVM function called in place of the assembly.
     pub model: String,
 }
@@ -65,6 +68,8 @@ pub struct InlineAsmSite<'a> {
     pub align_stack: bool,
     /// Name of the function whose body contains the assembly.
     pub function: &'a str,
+    /// LLVM call signature (`<ret> (<arg>, ...)`) of the assembly site.
+    pub signature: &'a str,
 }
 
 /// LLVM inline-assembly template dialect used as part of an exact model match.
@@ -90,12 +95,16 @@ impl InlineAsmModel {
             .function
             .as_deref()
             .is_none_or(|qualified| qualified == site.function)
+            && self
+                .signature
+                .as_deref()
+                .is_none_or(|qualified| qualified == site.signature)
     }
 
     /// Whether two rules could both apply to the same call site.
     ///
-    /// Rules qualified by different enclosing functions never overlap; an unqualified rule
-    /// overlaps every rule with the same assembly.
+    /// Rules qualified by different enclosing functions or different signatures never overlap; an
+    /// unqualified field overlaps every value in that dimension.
     fn overlaps(&self, other: &Self) -> bool {
         self.same_assembly(
             &other.asm,
@@ -106,9 +115,12 @@ impl InlineAsmModel {
         ) && (self.function == other.function
             || self.function.is_none()
             || other.function.is_none())
+            && (self.signature == other.signature
+                || self.signature.is_none()
+                || other.signature.is_none())
     }
 
-    /// Whether the assembly itself is identical, ignoring any `function` qualifier.
+    /// Whether the assembly itself is identical, ignoring any `function` or `signature` qualifier.
     pub(crate) fn same_assembly(
         &self,
         asm: &str,
@@ -266,6 +278,7 @@ impl ContractMap {
                      side_effects,
                      align_stack,
                      function,
+                     signature,
                      model,
                  }| InlineAsmModel {
                     asm,
@@ -274,6 +287,7 @@ impl ContractMap {
                     side_effects,
                     align_stack,
                     function: function.map(name),
+                    signature,
                     model: name(model),
                 },
             )
@@ -361,6 +375,16 @@ impl ContractMap {
             if model.function.as_deref().is_some_and(str::is_empty) {
                 bail!(
                     "{}: inline asm model `function` qualifier must be nonempty",
+                    path.display()
+                );
+            }
+            if model
+                .signature
+                .as_deref()
+                .is_some_and(|sig| sig.trim().is_empty() || sig.trim() != sig)
+            {
+                bail!(
+                    "{}: inline asm model `signature` qualifier must be nonempty and trimmed",
                     path.display()
                 );
             }
@@ -595,6 +619,7 @@ mod tests {
                     side_effects: true,
                     align_stack: false,
                     function: "other",
+                    signature: "i32 (i32)",
                 })
                 .is_none()
         );
@@ -607,6 +632,7 @@ mod tests {
                     side_effects: true,
                     align_stack: false,
                     function: "target",
+                    signature: "i32 (i32)",
                 })
                 .unwrap()
                 .model,
@@ -622,6 +648,7 @@ mod tests {
                     side_effects: true,
                     align_stack: false,
                     function: "target",
+                    signature: "i32 (i32)",
                 })
                 .is_none()
         );
@@ -634,6 +661,7 @@ mod tests {
                     side_effects: false,
                     align_stack: false,
                     function: "target",
+                    signature: "i32 (i32)",
                 })
                 .is_none()
         );
@@ -646,8 +674,132 @@ mod tests {
                     side_effects: true,
                     align_stack: true,
                     function: "target",
+                    signature: "i32 (i32)",
                 })
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn disambiguates_inline_asm_by_signature() {
+        let contracts = super::parse_contracts(
+            r#"
+            [[inline_asm]]
+            asm = "opaque $0"
+            constraints = "=r,r"
+            dialect = "att"
+            side_effects = false
+            align_stack = false
+            signature = "i32 (i32)"
+            model = "model_i32"
+
+            [[inline_asm]]
+            asm = "opaque $0"
+            constraints = "=r,r"
+            dialect = "att"
+            side_effects = false
+            align_stack = false
+            signature = "i64 (i64)"
+            model = "model_i64"
+            "#,
+        )
+        .expect("distinct signatures should not overlap");
+
+        assert_eq!(
+            contracts
+                .inline_asm_model(&super::InlineAsmSite {
+                    asm: "opaque $0",
+                    constraints: "=r,r",
+                    dialect: super::InlineAsmDialect::Att,
+                    side_effects: false,
+                    align_stack: false,
+                    function: "f",
+                    signature: "i32 (i32)",
+                })
+                .unwrap()
+                .model,
+            "model_i32"
+        );
+        assert_eq!(
+            contracts
+                .inline_asm_model(&super::InlineAsmSite {
+                    asm: "opaque $0",
+                    constraints: "=r,r",
+                    dialect: super::InlineAsmDialect::Att,
+                    side_effects: false,
+                    align_stack: false,
+                    function: "f",
+                    signature: "i64 (i64)",
+                })
+                .unwrap()
+                .model,
+            "model_i64"
+        );
+        assert!(
+            contracts
+                .inline_asm_model(&super::InlineAsmSite {
+                    asm: "opaque $0",
+                    constraints: "=r,r",
+                    dialect: super::InlineAsmDialect::Att,
+                    side_effects: false,
+                    align_stack: false,
+                    function: "f",
+                    signature: "i16 (i16)",
+                })
+                .is_none()
+        );
+        assert!(
+            super::parse_contracts(
+                r#"
+                [[inline_asm]]
+                asm = "opaque $0"
+                constraints = "=r,r"
+                dialect = "att"
+                side_effects = false
+                align_stack = false
+                signature = "i32 (i32)"
+                model = "model_i32"
+
+                [[inline_asm]]
+                asm = "opaque $0"
+                constraints = "=r,r"
+                dialect = "att"
+                side_effects = false
+                align_stack = false
+                model = "model_any"
+                "#,
+            )
+            .is_err()
+        );
+        assert!(
+            super::parse_contracts(
+                r#"
+                [[inline_asm]]
+                asm = "opaque $0"
+                constraints = "=r,r"
+                dialect = "att"
+                side_effects = false
+                align_stack = false
+                signature = "   "
+                model = "model_i32"
+                "#,
+            )
+            .is_err()
+        );
+        assert!(
+            super::parse_contracts(
+                r#"
+                [[inline_asm]]
+                asm = "opaque $0"
+                constraints = "=r,r"
+                dialect = "att"
+                side_effects = false
+                align_stack = false
+                signature = " i32 (i32) "
+                model = "model_i32"
+                "#,
+            )
+            .is_err()
         );
     }
 
@@ -675,6 +827,7 @@ mod tests {
                     side_effects: true,
                     align_stack: false,
                     function: "main",
+                    signature: "void ()",
                 })
                 .is_some()
         );

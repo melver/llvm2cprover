@@ -2319,59 +2319,72 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
         body: &mut Vec<Stmt>,
         loc: Location,
     ) -> Result<bool> {
-        // Skip the lookup and site construction when no rules are configured, which is the
-        // common case and keeps unmodelled assembly on the direct fail-closed path. The metadata
-        // itself is decoded once by the caller and shared with manifest generation.
+        // Skip the signature lookup when no rule could match this template in this function, which
+        // is the common case and keeps unmodelled assembly on the direct fail-closed path. The
+        // metadata itself is decoded once by the caller and shared with manifest generation.
         let function_name = self.function_name.clone();
-        let site = self
-            .contracts
-            .has_inline_asm_models()
-            .then(|| InlineAsmSite {
-                asm: &metadata.asm,
-                constraints: &metadata.constraints,
-                dialect: metadata.dialect,
-                side_effects: metadata.side_effects,
-                align_stack: metadata.align_stack,
-                function: &function_name,
-            });
-        if let Some(site) = &site
-            && let Some(mapping) = self.contracts.inline_asm_model(site)
-        {
-            if mapping.model == self.function_name {
-                anyhow::bail!(
-                    "inline asm model `{}` recursively matches assembly in its own body",
-                    mapping.model
-                );
-            }
-            if metadata.can_unwind {
-                return Err(Diagnostic::unsupported_feature(
-                    UnsupportedFeature::InlineAsm,
-                    format!(
-                        "inline asm model `{}` cannot replace unwind-capable assembly in {}",
-                        mapping.model, self.function_name
-                    ),
+        if !self.contracts.inline_asm_models().any(|mapping| {
+            mapping
+                .function
+                .as_deref()
+                .is_none_or(|qualified| qualified == function_name)
+                && mapping.same_assembly(
+                    &metadata.asm,
+                    &metadata.constraints,
+                    metadata.dialect,
+                    metadata.side_effects,
+                    metadata.align_stack,
                 )
-                .with_symbol(self.function_name.clone())
-                .with_location(loc)
-                .into());
-            }
-            // SAFETY: `instruction` is a call, invoke, or callbr (`CallBase`), as
-            // `LLVMGetNumArgOperands` requires.
-            let arguments = (0..unsafe { LLVMGetNumArgOperands(instruction.as_value_ref()) })
-                .map(|index| self.lower_operand(instruction, index))
-                .collect::<Result<Vec<_>>>()?;
-            let function = self.function_expr(&mapping.model, loc)?;
-            self.validate_inline_asm_model_signature(
-                instruction,
-                &mapping.model,
-                &function,
-                &arguments,
-            )?;
-            self.emit_call_result(instruction, function, arguments, body, loc)?;
-            self.report.inline_asm_model(site, &mapping.model);
-            return Ok(true);
+        }) {
+            return Ok(false);
         }
-        Ok(false)
+        let signature = super::asm_manifest::inline_asm_signature(instruction)?;
+        let site = InlineAsmSite {
+            asm: &metadata.asm,
+            constraints: &metadata.constraints,
+            dialect: metadata.dialect,
+            side_effects: metadata.side_effects,
+            align_stack: metadata.align_stack,
+            function: &function_name,
+            signature: &signature,
+        };
+        let Some(mapping) = self.contracts.inline_asm_model(&site) else {
+            return Ok(false);
+        };
+        if mapping.model == self.function_name {
+            anyhow::bail!(
+                "inline asm model `{}` recursively matches assembly in its own body",
+                mapping.model
+            );
+        }
+        if metadata.can_unwind {
+            return Err(Diagnostic::unsupported_feature(
+                UnsupportedFeature::InlineAsm,
+                format!(
+                    "inline asm model `{}` cannot replace unwind-capable assembly in {}",
+                    mapping.model, self.function_name
+                ),
+            )
+            .with_symbol(self.function_name.clone())
+            .with_location(loc)
+            .into());
+        }
+        // SAFETY: `instruction` is a call, invoke, or callbr (`CallBase`), as
+        // `LLVMGetNumArgOperands` requires.
+        let arg_count = unsafe { LLVMGetNumArgOperands(instruction.as_value_ref()) };
+        let arguments = (0..arg_count)
+            .map(|index| self.lower_operand(instruction, index))
+            .collect::<Result<Vec<_>>>()?;
+        let function = self.function_expr(&mapping.model, loc)?;
+        self.validate_inline_asm_model_signature(
+            instruction,
+            &mapping.model,
+            &function,
+            &arguments,
+        )?;
+        self.emit_call_result(instruction, function, arguments, body, loc)?;
+        self.report.inline_asm_model(&site, &mapping.model);
+        Ok(true)
     }
 
     fn unsupported_inline_asm(
@@ -3147,6 +3160,17 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 args,
                 body,
                 Expr::mul_overflow_result,
+                callee_name.starts_with("llvm.s"),
+            )?;
+            return Ok(true);
+        }
+
+        if callee_name.starts_with("llvm.umulh.") || callee_name.starts_with("llvm.smulh.") {
+            self.lower_mulh_intrinsic(
+                callee_name,
+                instruction,
+                args,
+                body,
                 callee_name.starts_with("llvm.s"),
             )?;
             return Ok(true);
@@ -4453,6 +4477,53 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 .member("overflowed", self.symbols)
                 .cast_to(Type::bool())
                 .ternary(sat, overflow.member("result", self.symbols))
+        })?;
+        self.assign_result(instruction, body, value)
+    }
+
+    fn lower_mulh_intrinsic(
+        &mut self,
+        callee_name: &str,
+        instruction: InstructionValue<'ctx>,
+        args: &[Expr],
+        body: &mut Vec<Stmt>,
+        signed: bool,
+    ) -> Result<()> {
+        let [lhs, rhs] = args else {
+            return Err(self
+                .unsupported_intrinsic(callee_name, "expects two operands")
+                .into());
+        };
+        if lhs.typ() != rhs.typ() {
+            return Err(self
+                .unsupported_intrinsic(callee_name, "expects matching integer operands")
+                .into());
+        }
+        let typ = lhs.typ().clone();
+        let scalar_type = typ.base_type().filter(|_| typ.is_vector()).unwrap_or(&typ);
+        let op_type = self.int_type(scalar_type, signed)?;
+        let width = self.integer_width(&op_type)?;
+        let wide_width = width
+            .checked_mul(2)
+            .ok_or_else(|| self.unsupported_intrinsic(callee_name, "operand bit width overflow"))?;
+        let wide_type = if signed {
+            Type::signed_int(wide_width)
+        } else {
+            Type::unsigned_int(wide_width)
+        };
+        // Keep the shift count unsigned: for `i1` (`wide_width == 2`), `2` does not fit in
+        // `signedbv[2]`, which makes CBMC's undefined-shift check wrap the bound to `-2`.
+        let shift = Expr::int_constant(width, Type::unsigned_int(wide_width));
+        let value = self.zip_lanes(&typ, lhs, rhs, |lhs, rhs| {
+            let lhs = lhs.cast_to(op_type.clone()).cast_to(wide_type.clone());
+            let rhs = rhs.cast_to(op_type.clone()).cast_to(wide_type.clone());
+            let product = lhs.mul(rhs);
+            let shifted = if signed {
+                product.ashr(shift.clone())
+            } else {
+                product.lshr(shift.clone())
+            };
+            shifted.cast_to(op_type.clone())
         })?;
         self.assign_result(instruction, body, value)
     }

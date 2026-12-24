@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 The llvm2cprover Authors
+
+[[inline_asm]]
+asm = "nop # $0 $1"
+constraints = "=r,r"
+dialect = "att"
+side_effects = false
+align_stack = false
+signature = "i32 (i32)"
+model = "model_i32"
+
+[[inline_asm]]
+asm = "nop # $0 $1"
+constraints = "=r,r"
+dialect = "att"
+side_effects = false
+align_stack = false
+signature = "i64 (i64)"
+model = "model_i64"

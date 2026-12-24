@@ -205,7 +205,7 @@ model = "model"
     );
     let report_json: Value = serde_json::from_slice(&fs::read(&report).expect("missing report"))
         .expect("invalid report");
-    assert_eq!(report_json["schema_version"], 4);
+    assert_eq!(report_json["schema_version"], 5);
     assert_eq!(report_json["machine_model"], "lp64");
     assert_eq!(report_json["target_triple"], "x86_64-unknown-linux-gnu");
     assert_eq!(
@@ -413,13 +413,17 @@ model = "model"
 
     let report_json: Value = serde_json::from_slice(&fs::read(&report).expect("missing report"))
         .expect("invalid report");
-    assert_eq!(report_json["schema_version"], 4);
+    assert_eq!(report_json["schema_version"], 5);
     assert_eq!(report_json["inline_asm_models"][0]["asm"], "opaque");
     assert_eq!(report_json["inline_asm_models"][0]["constraints"], "=r,r");
     assert_eq!(report_json["inline_asm_models"][0]["dialect"], "att");
     assert_eq!(report_json["inline_asm_models"][0]["side_effects"], true);
     assert_eq!(report_json["inline_asm_models"][0]["align_stack"], false);
     assert_eq!(report_json["inline_asm_models"][0]["function"], "f");
+    assert_eq!(
+        report_json["inline_asm_models"][0]["signature"],
+        "i32 (i32)"
+    );
     assert_eq!(report_json["inline_asm_models"][0]["model"], "model");
     assert_eq!(report_json["inline_asm_models"][0]["discharged"], false);
 
@@ -608,7 +612,7 @@ model = "model_first"
 }
 
 #[test]
-fn asm_manifest_qualifies_cross_function_signatures_but_flags_same_function_conflicts() {
+fn asm_manifest_qualifies_polymorphic_templates_by_signature() {
     let input = input_file(
         r#"
 define i32 @scalar32(i32 %value) {
@@ -645,17 +649,185 @@ entry:
     let entries = generated["inline_asm"]
         .as_array()
         .expect("missing inline_asm entries");
-    assert_eq!(entries.len(), 3);
-    assert_eq!(entries[0]["function"].as_str(), Some("mixed"));
-    assert_eq!(entries[1]["function"].as_str(), Some("scalar32"));
-    assert_eq!(entries[2]["function"].as_str(), Some("scalar64"));
-    assert!(stdout.contains(
-        "an enclosing function uses this template with incompatible signatures; function qualification cannot distinguish those sites"
-    ));
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["signature"].as_str(), Some("i32 (i32)"));
+    assert_eq!(entries[1]["signature"].as_str(), Some("i64 (i64)"));
+    assert!(entries[0].get("function").is_none());
+    assert!(entries[1].get("function").is_none());
+    assert!(stdout.contains("# Enclosing functions: \"mixed\", \"scalar32\""));
+    assert!(stdout.contains("# Enclosing functions: \"mixed\", \"scalar64\""));
+    llvm2cprover::contracts::parse_contracts(&stdout)
+        .expect("signature-qualified manifest entries should not overlap");
     assert!(
         String::from_utf8_lossy(&output.stderr)
             .contains("1 distinct inline-assembly template(s) from 4 unmatched site(s)")
     );
+}
+
+#[test]
+fn asm_manifest_uses_compact_named_struct_signatures_and_composes_across_entries() {
+    let input = input_file(
+        r#"
+%"Pair (32)" = type { i32, i32 }
+
+define %"Pair (32)" @scalar32(i32 %value) {
+entry:
+  %result = call %"Pair (32)" asm sideeffect "polymorphic", "=r,=r,r"(i32 %value)
+  ret %"Pair (32)" %result
+}
+
+define { i64, i64 } @scalar64(i64 %value) {
+entry:
+  %result = call { i64, i64 } asm sideeffect "polymorphic", "=r,=r,r"(i64 %value)
+  ret { i64, i64 } %result
+}
+"#,
+    );
+    let first = Command::new(env!("CARGO_BIN_EXE_llvm2cprover"))
+        .args([
+            "--input-format=ll",
+            "--emit-asm-manifest",
+            "--entry",
+            "scalar32",
+        ])
+        .arg(&input)
+        .output()
+        .expect("failed to emit manifest for scalar32");
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_toml = String::from_utf8(first.stdout).expect("manifest was not UTF-8");
+    assert!(first_toml.contains(r#"# Required model signature: %"Pair (32)" @model(i32)"#));
+    let first_doc: toml::Value = toml::from_str(&first_toml).expect("manifest was not valid TOML");
+    let first_entries = first_doc["inline_asm"]
+        .as_array()
+        .expect("missing inline_asm entries");
+    assert_eq!(first_entries.len(), 1);
+    assert_eq!(
+        first_entries[0]["signature"].as_str(),
+        Some(r#"%"Pair (32)" (i32)"#)
+    );
+
+    let first_manifest = input.with_extension("first.toml");
+    fs::write(&first_manifest, &first_toml).expect("failed to write first manifest");
+    let second = Command::new(env!("CARGO_BIN_EXE_llvm2cprover"))
+        .args([
+            "--input-format=ll",
+            "--emit-asm-manifest",
+            "--entry",
+            "scalar64",
+            "--contracts",
+        ])
+        .arg(&first_manifest)
+        .arg(&input)
+        .output()
+        .expect("failed to emit manifest for scalar64");
+    fs::remove_file(&input).expect("failed to remove test input");
+    fs::remove_file(&first_manifest).expect("failed to remove first manifest");
+
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let second_toml = String::from_utf8(second.stdout).expect("manifest was not UTF-8");
+    let second_doc: toml::Value =
+        toml::from_str(&second_toml).expect("manifest was not valid TOML");
+    let second_entries = second_doc["inline_asm"]
+        .as_array()
+        .expect("missing inline_asm entries");
+    assert_eq!(second_entries.len(), 1);
+    assert_eq!(
+        second_entries[0]["signature"].as_str(),
+        Some("{ i64, i64 } (i64)")
+    );
+    llvm2cprover::contracts::parse_contracts(&format!("{first_toml}\n{second_toml}"))
+        .expect("entry-scoped manifests for distinct signatures should compose");
+
+    let unnamed = input_file(
+        r#"
+%0 = type { i32, i32 }
+
+define %0 @unnamed_pair(i32 %value) {
+entry:
+  %result = call %0 asm sideeffect "polymorphic", "=r,=r,r"(i32 %value)
+  ret %0 %result
+}
+"#,
+    );
+    let unnamed_out = Command::new(env!("CARGO_BIN_EXE_llvm2cprover"))
+        .args(["--input-format=ll", "--emit-asm-manifest"])
+        .arg(&unnamed)
+        .output()
+        .expect("failed to run llvm2cprover on unnamed struct asm");
+    fs::remove_file(&unnamed).expect("failed to remove unnamed test input");
+    assert!(!unnamed_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&unnamed_out.stderr).contains("unnamed identified struct"),
+        "{}",
+        String::from_utf8_lossy(&unnamed_out.stderr)
+    );
+}
+
+#[test]
+fn asm_manifest_supports_entry_and_pre_passes() {
+    let input = input_file(
+        r#"
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @init_ctor, ptr null }]
+
+define void @init_ctor() {
+entry:
+  call void asm sideeffect "nop", ""()
+  ret void
+}
+
+define void @dead_fn() {
+entry:
+  call void asm sideeffect "ud2", ""()
+  ret void
+}
+
+define void @main() {
+entry:
+  br i1 false, label %dead, label %live
+dead:
+  call void asm sideeffect "hlt", ""()
+  ret void
+live:
+  call void asm sideeffect "pause", ""()
+  ret void
+}
+"#,
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_llvm2cprover"))
+        .args([
+            "--input-format=ll",
+            "--emit-asm-manifest",
+            "--entry",
+            "main",
+            "--pre-passes",
+            "simplifycfg",
+        ])
+        .arg(&input)
+        .output()
+        .expect("failed to emit scoped inline asm manifest");
+    fs::remove_file(input).expect("failed to remove test input");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("manifest was not UTF-8");
+    let generated: toml::Value = toml::from_str(&stdout).expect("manifest was not valid TOML");
+    let entries = generated["inline_asm"]
+        .as_array()
+        .expect("missing inline_asm entries");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["asm"].as_str(), Some("nop"));
+    assert_eq!(entries[1]["asm"].as_str(), Some("pause"));
 }
 
 #[test]
@@ -899,6 +1071,7 @@ requires = "missing_other_requires"
         report_json["undefined_functions"],
         serde_json::json!(["reachable_extern"])
     );
+    assert_eq!(report_json["undefined_globals"], serde_json::json!([]));
     assert_eq!(
         report_json["contracts"],
         serde_json::json!([
@@ -909,6 +1082,109 @@ requires = "missing_other_requires"
                 "discharged": false,
             }
         ])
+    );
+}
+
+#[test]
+fn report_lists_referenced_undefined_globals_in_entry_cone() {
+    let input = input_file(
+        r#"
+@defined_g = global i32 7
+@reachable_ext = external global i32
+@unused_ext = external global i32
+@unreachable_ext = external global i32
+
+define i32 @dead() {
+entry:
+  %v = load i32, ptr @unreachable_ext, align 4
+  ret i32 %v
+}
+
+define i32 @main() {
+entry:
+  %a = load i32, ptr @defined_g, align 4
+  %b = load i32, ptr @reachable_ext, align 4
+  %sum = add i32 %a, %b
+  ret i32 %sum
+}
+"#,
+    );
+    let goto = input.with_extension("goto");
+    let report = input.with_extension("report.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_llvm2cprover"))
+        .args(["--input-format=ll", "--entry", "main", "--report"])
+        .arg(&report)
+        .arg("-o")
+        .arg(&goto)
+        .arg(&input)
+        .output()
+        .expect("failed to run llvm2cprover");
+    fs::remove_file(&input).expect("failed to remove test input");
+    let _ = fs::remove_file(&goto);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("missing report"))
+            .expect("report was not valid JSON");
+    fs::remove_file(&report).expect("failed to remove report");
+
+    assert_eq!(
+        report_json["undefined_globals"],
+        serde_json::json!(["reachable_ext"])
+    );
+}
+
+#[test]
+fn report_omits_unused_and_dce_dead_constant_undefined_globals() {
+    let input = input_file(
+        r#"
+@live_ext = external global i32
+@unused_ext = external global i32
+@dce_ext = external global [4 x i8]
+declare i32 @pers_ext(...)
+
+define i32 @main() personality ptr @pers_ext {
+entry:
+  %dead = load i8, ptr getelementptr ([4 x i8], ptr @dce_ext, i64 0, i64 1), align 1
+  %live = load i32, ptr @live_ext, align 4
+  ret i32 %live
+}
+"#,
+    );
+    let goto = input.with_extension("goto");
+    let report = input.with_extension("report.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_llvm2cprover"))
+        .args(["--input-format=ll", "--pre-passes", "dce", "--report"])
+        .arg(&report)
+        .arg("-o")
+        .arg(&goto)
+        .arg(&input)
+        .output()
+        .expect("failed to run llvm2cprover");
+    fs::remove_file(&input).expect("failed to remove test input");
+    let _ = fs::remove_file(&goto);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("missing report"))
+            .expect("report was not valid JSON");
+    fs::remove_file(&report).expect("failed to remove report");
+
+    assert_eq!(
+        report_json["undefined_globals"],
+        serde_json::json!(["live_ext"])
+    );
+    assert_eq!(
+        report_json["undefined_functions"],
+        serde_json::json!(["pers_ext"])
     );
 }
 

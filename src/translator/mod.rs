@@ -475,18 +475,42 @@ impl Translator {
 }
 
 /// Parse an LLVM module and generate inline-assembly model stubs without lowering it.
+///
+/// When `pre_passes` is `Some`, runs the requested LLVM pass pipeline (`opt -passes=` syntax) and
+/// verifies the result before scanning. When `entry` is non-empty, restricts scanning to the cone
+/// of influence reachable from `entry` and any lowered `llvm.global_ctors`/`.preinit_array`/
+/// `.init_array` roots.
 pub fn emit_asm_manifest(
     input: TranslationInput,
     input_format: InputFormat,
     contract_paths: &[PathBuf],
+    entry: &BTreeSet<String>,
+    pre_passes: Option<&str>,
 ) -> Result<AsmManifest> {
     let bytes = read_input(&input)?;
     let context = Context::create();
     let module = parse_module(&context, &input, input_format, &bytes)?;
     verify_module(&module)?;
+    if let Some(passes) = pre_passes {
+        run_passes(&module, passes, true)?;
+    }
     name_anonymous_values(&module);
     let contracts = contracts::load_contracts(contract_paths)?;
-    asm_manifest::generate(&module, &contracts)
+    let cone = if entry.is_empty() {
+        None
+    } else {
+        let global_ctors = structors::lower_global_ctors(&module, "")?;
+        let mut roots = entry.clone();
+        roots.extend(global_ctors);
+        Some(symbols::ConeOfInfluence::compute(
+            &module,
+            &contracts,
+            &roots,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        )?)
+    };
+    asm_manifest::generate(&module, &contracts, cone.as_ref())
 }
 
 /// Check that every assigns helper's body is observationally read-only.
