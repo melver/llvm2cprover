@@ -87,7 +87,6 @@ struct Cli {
         long,
         conflicts_with_all = [
             "output",
-            "entry",
             "fp_groups",
             "replace_with_contract",
             "enforce_contract",
@@ -96,7 +95,6 @@ struct Cli {
             "unsound",
             "strict",
             "report",
-            "pre_passes",
             "no_verify"
         ]
     )]
@@ -192,10 +190,13 @@ fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
     let diagnostics = cli.diagnostics;
     if cli.emit_asm_manifest {
+        let entry = cli.entry.into_iter().collect();
         return match emit_asm_manifest(
             input_from_cli(cli.input),
             cli.input_format.into(),
             &cli.contracts,
+            &entry,
+            cli.pre_passes.as_deref(),
         ) {
             Ok(manifest) => {
                 print!("{}", manifest.toml);

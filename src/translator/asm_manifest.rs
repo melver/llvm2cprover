@@ -32,6 +32,8 @@ use serde::Serialize;
 
 use crate::contracts::{ContractMap, InlineAsmDialect, InlineAsmModel, InlineAsmSite};
 
+use super::symbols::ConeOfInfluence;
+
 /// Wrapper matching the manifest's `[[inline_asm]]` array-of-tables shape.
 #[derive(Serialize)]
 struct ManifestSkeleton {
@@ -108,13 +110,20 @@ struct TemplateSites {
 }
 
 /// Scan a parsed module and render models for every unmatched, modellable assembly site.
-pub(crate) fn generate(module: &Module<'_>, contracts: &ContractMap) -> Result<AsmManifest> {
+pub(crate) fn generate(
+    module: &Module<'_>,
+    contracts: &ContractMap,
+    cone: Option<&ConeOfInfluence>,
+) -> Result<AsmManifest> {
     let has_module_asm = has_module_inline_asm(module);
     let mut templates = BTreeMap::<TemplateKey, TemplateSites>::new();
     let mut unwind_sites = 0;
 
     for function in module.get_functions() {
         let function_name = function.get_name().to_string_lossy().into_owned();
+        if cone.is_some_and(|cone| !cone.lowered_functions.contains(&function_name)) {
+            continue;
+        }
         for block in function.get_basic_blocks() {
             for instruction in block.get_instructions() {
                 let opcode = instruction.get_opcode();

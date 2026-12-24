@@ -594,13 +594,16 @@ module before writing models by hand:
 llvm2cprover --emit-asm-manifest input.bc > inline-asm.toml
 ```
 
-Repeat `--contracts` to omit sites already covered by existing manifests. The
-generated TOML is written to standard output, while template and site counts go
-to standard error so redirection remains safe. Each entry records the enclosing
+Repeat `--contracts` to omit sites already covered by existing manifests. Pass
+`--pre-passes` to run LLVM passes first, and pass `--entry` to restrict
+generation to the reachable cone (including global constructors). The generated
+TOML is written to standard output, while template and site counts go to
+standard error so redirection remains safe. Each entry records the enclosing
 functions and required LLVM model signature in comments, and emits a `signature`
-qualifier so incompatible sites are distinguished even inside the same function.
-Unwind-capable and module-level assembly are reported but omitted because
-call-site model mappings cannot replace them.
+qualifier so incremental manifests built with `--contracts` across `--entry`
+cones do not capture incompatible sites and distinguish polymorphic sites even
+inside the same function. Unwind-capable and module-level assembly are reported
+but omitted because call-site model mappings cannot replace them.
 
 For `callbr`/asm-goto, the model executes once for the assembly effects, then
 verification considers the fallthrough and every indirect successor with normal
