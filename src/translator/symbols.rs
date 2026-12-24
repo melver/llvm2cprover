@@ -15,13 +15,15 @@ use cprover_bindings::MachineModel as GotoMachineModel;
 use cprover_bindings::goto_program::{
     Expr, Location, Parameter, Symbol, SymbolTable, SymbolValues, Type,
 };
+use inkwell::llvm_sys::LLVMTypeKind;
 use inkwell::llvm_sys::core::{
-    LLVMGetCalledValue, LLVMGetNumArgOperands, LLVMGetNumOperands, LLVMGetOperand, LLVMIsAConstant,
+    LLVMCountParamTypes, LLVMGetCalledValue, LLVMGetNumArgOperands, LLVMGetNumOperands,
+    LLVMGetOperand, LLVMGetParamTypes, LLVMGetReturnType, LLVMGetTypeKind, LLVMIsAConstant,
     LLVMIsAGlobalVariable, LLVMIsAInlineAsm,
 };
 use inkwell::llvm_sys::prelude::LLVMValueRef;
 use inkwell::module::{Linkage, Module};
-use inkwell::types::BasicTypeEnum;
+use inkwell::types::{AsTypeRef, BasicTypeEnum};
 use inkwell::values::{
     AsValueRef, BasicValue, BasicValueEnum, CallSiteValue, FunctionValue, GlobalValue,
     InstructionOpcode, InstructionValue,
@@ -335,7 +337,30 @@ impl SymbolBuilder {
         if let Some(typ) = self.override_runtime_function_type(function_name.as_str()) {
             return Ok(typ);
         }
-        let mut parameters = Vec::with_capacity(function.count_params() as usize);
+        // Inkwell panics converting `metadata` or `token` types to `BasicTypeEnum` /
+        // `BasicValueEnum`; inspect raw LLVM type kinds before querying parameters or return type.
+        let fn_ty = function.get_type().as_type_ref();
+        // SAFETY: `fn_ty` is a live LLVM function type.
+        let param_count = unsafe { LLVMCountParamTypes(fn_ty) } as usize;
+        let mut raw_types = vec![std::ptr::null_mut(); param_count];
+        if param_count > 0 {
+            // SAFETY: `raw_types` has room for `param_count` `LLVMTypeRef` entries.
+            unsafe { LLVMGetParamTypes(fn_ty, raw_types.as_mut_ptr()) };
+        }
+        // SAFETY: `fn_ty` is a live LLVM function type.
+        raw_types.push(unsafe { LLVMGetReturnType(fn_ty) });
+        for raw_ty in raw_types {
+            if matches!(
+                // SAFETY: `raw_ty` is a live LLVM type from `fn_ty`.
+                unsafe { LLVMGetTypeKind(raw_ty) },
+                LLVMTypeKind::LLVMMetadataTypeKind | LLVMTypeKind::LLVMTokenTypeKind
+            ) {
+                return Err(super::Diagnostic::unsupported_type(
+                    "unsupported metadata or token signature type",
+                ));
+            }
+        }
+        let mut parameters = Vec::with_capacity(param_count);
         let names = util::parameter_base_names(function);
         for ((index, param), base) in function.get_params().into_iter().enumerate().zip(names) {
             let typ = match self.lowerer.lower_param_byval(function, index as u32)? {

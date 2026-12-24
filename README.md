@@ -292,7 +292,10 @@ construct. In particular:
   in a struct, and odd-width integers such as `i24` as array elements, counted
   or dynamic `alloca`s, or `getelementptr` source types (packed instead of
   LLVM's padded stride); a single such object may be smaller than LLVM's, so an
-  access to its padding is a false alarm.
+  access to its padding is a false alarm. External globals of named opaque
+  struct type lower as incomplete structs, so address operations work and
+  linking with a defining module merges the type, while dereferencing one in
+  isolation fails bounds checks.
 - An untracked `stackrestore` fails closed, as does a dynamic `alloca` in a
   loop that no `stacksave` before it in its block restores on every iteration.
 - Non-assembly `callbr`, unwind-capable inline assembly, and overlapping
@@ -563,6 +566,9 @@ lowering, and is the only directive an intrinsic accepts:
 [functions."llvm.x86.sse2.pmovmskb.128"]
 model = "__model_pmovmskb128"
 ```
+
+Intrinsics with `metadata` or `token` types in their signature cannot be
+modeled.
 
 ## Inline-assembly models
 
