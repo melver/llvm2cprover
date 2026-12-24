@@ -3152,6 +3152,17 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
             return Ok(true);
         }
 
+        if callee_name.starts_with("llvm.umulh.") || callee_name.starts_with("llvm.smulh.") {
+            self.lower_mulh_intrinsic(
+                callee_name,
+                instruction,
+                args,
+                body,
+                callee_name.starts_with("llvm.s"),
+            )?;
+            return Ok(true);
+        }
+
         if let Some((property, message)) = failure_hook(callee_name) {
             // `__assert_fail(assertion, file, line, function)`: report the assertion text.
             let message = (callee_name == "__assert_fail")
@@ -4453,6 +4464,53 @@ impl<'a, 'ctx, 'c> FunctionLowerer<'a, 'ctx, 'c> {
                 .member("overflowed", self.symbols)
                 .cast_to(Type::bool())
                 .ternary(sat, overflow.member("result", self.symbols))
+        })?;
+        self.assign_result(instruction, body, value)
+    }
+
+    fn lower_mulh_intrinsic(
+        &mut self,
+        callee_name: &str,
+        instruction: InstructionValue<'ctx>,
+        args: &[Expr],
+        body: &mut Vec<Stmt>,
+        signed: bool,
+    ) -> Result<()> {
+        let [lhs, rhs] = args else {
+            return Err(self
+                .unsupported_intrinsic(callee_name, "expects two operands")
+                .into());
+        };
+        if lhs.typ() != rhs.typ() {
+            return Err(self
+                .unsupported_intrinsic(callee_name, "expects matching integer operands")
+                .into());
+        }
+        let typ = lhs.typ().clone();
+        let scalar_type = typ.base_type().filter(|_| typ.is_vector()).unwrap_or(&typ);
+        let op_type = self.int_type(scalar_type, signed)?;
+        let width = self.integer_width(&op_type)?;
+        let wide_width = width
+            .checked_mul(2)
+            .ok_or_else(|| self.unsupported_intrinsic(callee_name, "operand bit width overflow"))?;
+        let wide_type = if signed {
+            Type::signed_int(wide_width)
+        } else {
+            Type::unsigned_int(wide_width)
+        };
+        // Keep the shift count unsigned: for `i1` (`wide_width == 2`), `2` does not fit in
+        // `signedbv[2]`, which makes CBMC's undefined-shift check wrap the bound to `-2`.
+        let shift = Expr::int_constant(width, Type::unsigned_int(wide_width));
+        let value = self.zip_lanes(&typ, lhs, rhs, |lhs, rhs| {
+            let lhs = lhs.cast_to(op_type.clone()).cast_to(wide_type.clone());
+            let rhs = rhs.cast_to(op_type.clone()).cast_to(wide_type.clone());
+            let product = lhs.mul(rhs);
+            let shifted = if signed {
+                product.ashr(shift.clone())
+            } else {
+                product.lshr(shift.clone())
+            };
+            shifted.cast_to(op_type.clone())
         })?;
         self.assign_result(instruction, body, value)
     }
